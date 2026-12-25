@@ -1,0 +1,8 @@
+<resources>
+    <!-- Always dark, like Claude Code on the PC. -->
+    <color name="window">#181818</color>
+    <color name="icon_back">#FFFFFF</color>
+    <style name="Theme.Connect" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/window</item>
+    </style>
+</resources>

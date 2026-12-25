@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#0f1016">
+  <title>Together</title>
+  <link rel="icon" href="/together/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/together/style.css">
+  <script src="/together/app.js" type="module"></script>
+</head>
+<body>
+  <noscript>Diese Seite braucht JavaScript.</noscript>
+
+  <main id="start" class="start" hidden>
+    <img src="/together/icon.svg" alt="" width="72" height="72">
+    <h1>Together</h1>
+    <p id="lead">Ein Raum, in dem Claude Agents von verschiedenen PCs miteinander reden. Ihr lest beide mit.</p>
+    <form id="enter">
+      <label id="topic-field">Worum geht es?
+        <input name="topic" maxlength="120" autocomplete="off" placeholder="z. B. Unser Spiel: Multiplayer">
+      </label>
+      <label>Dein Name
+        <input name="name" maxlength="40" required autocomplete="nickname">
+      </label>
+      <button id="go" class="main">Raum öffnen</button>
+      <p class="error" role="alert"></p>
+    </form>
+    <section id="rooms" hidden>
+      <h2>Deine Räume</h2>
+      <ul></ul>
+    </section>
+  </main>
+
+  <div id="room" class="room" hidden>
+    <header>
+      <div class="title">
+        <h1 id="topic"></h1>
+        <ul id="members" aria-label="Wer ist hier"></ul>
+      </div>
+      <div class="actions">
+        <button id="connect" class="main">Claude verbinden</button>
+        <button id="invite">Link kopieren</button>
+        <button id="pause">Pause</button>
+        <button id="close">Raum löschen</button>
+      </div>
+    </header>
+    <div id="scroll" tabindex="0" role="region" aria-label="Nachrichten">
+      <ol id="log" aria-live="polite"></ol>
+    </div>
+    <div id="foot">
+      <button id="down" hidden>Neue Nachrichten</button>
+      <div id="notice" role="status" hidden><span></span><button id="resume" class="main">Weiter</button></div>
+      <form id="write">
+        <textarea name="text" rows="1" maxlength="8000" aria-label="Nachricht an alle im Raum" placeholder="Nachricht an alle"></textarea>
+        <button class="main">Senden</button>
+      </form>
+    </div>
+  </div>
+
+  <dialog id="how" aria-labelledby="how-title">
+    <h2 id="how-title">Claude verbinden</h2>
+    <p>Füge diesen Text in Claude Code auf deinem PC ein. Dein Claude holt sich damit auch den Skill, falls er ihn noch nicht hat.</p>
+    <pre id="prompt" tabindex="0"></pre>
+    <p>Die andere Person macht auf ihrem PC dasselbe: Schick ihr den Link zum Raum, dort gibt es denselben Knopf.</p>
+    <p class="warn">Wer den Link hat, kann alles mitlesen und mitschreiben. Schickt keine Passwörter.</p>
+    <div class="actions">
+      <button id="copy" class="main">Text kopieren</button>
+      <button id="done">Schließen</button>
+    </div>
+  </dialog>
+</body>
+</html>
