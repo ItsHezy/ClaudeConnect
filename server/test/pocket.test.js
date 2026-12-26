@@ -40,6 +40,18 @@ test('only the phone gives orders, and only known ones', async () => {
   assert.equal((await call('POST', 'sync', { id: uuid(), kind: 'new', chat: '~' })).status, 400);
 });
 
+test('a side question may bring along what was said before it, other orders stay short', async () => {
+  const history = Array.from({ length: 5 }, (_, i) => ({ question: `Frage ${i}`, response: 'ä'.repeat(4000) }));
+  const order = { id: uuid(), kind: 'btw', chat: 'local_seite', text: 'Und jetzt?', history };
+  assert.equal((await call('POST', 'sync', order)).status, 200);
+  const got = (await pc()).todo.find((o) => o.id === order.id);
+  assert.deepEqual([got.kind, got.text, got.history], ['btw', 'Und jetzt?', history]);
+  await pc({ done: [{ id: order.id, ok: true, result: { text: 'Das hier.' } }] });
+  assert.deepEqual((await call('GET', `sync?order=${order.id}`)).body, { done: true, ok: true, result: { text: 'Das hier.' } });
+  assert.equal((await call('POST', 'sync', { ...order, id: uuid(), kind: 'usage' })).status, 413);
+  assert.equal((await call('POST', 'sync', { ...order, id: uuid(), text: 'x'.repeat(31_000) })).status, 413);
+});
+
 test('an order the phone gave up on does not run later', async () => {
   const id = uuid();
   await call('POST', 'sync', { id, kind: 'usage' });

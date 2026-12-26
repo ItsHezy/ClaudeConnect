@@ -33,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -49,26 +50,41 @@ import androidx.compose.ui.unit.sp
 import java.io.IOException
 import kotlinx.coroutines.launch
 
-private const val CODE_LENGTH = 8
+/** Codes that go through a server on the web. PCs from before version 3 make the shorter ones. */
+private val SERVER_LENGTHS = setOf(8, 12)
 
 @Composable
 fun PairScreen(repo: Repo, notice: String?) {
     var code by rememberSaveable { mutableStateOf("") }
-    var url by rememberSaveable { mutableStateOf(BuildConfig.SERVER_URL) }
+    var url by rememberSaveable { mutableStateOf(repo.lastServer) }
     var editServer by rememberSaveable { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    val links = LocalUriHandler.current
+    val isWhole = code.length == DirectCode.LENGTH || code.length in SERVER_LENGTHS
 
     fun submit() {
-        if (busy || code.length != CODE_LENGTH) return
-        busy = true
+        if (busy || !isWhole) return
         error = null
+        val direct = DirectCode.read(code)
+        if (code.length == DirectCode.LENGTH && direct == null) {
+            error = "In dem Code ist ein Tippfehler."
+            return
+        }
+        if (direct == null && url.isBlank()) {
+            editServer = true
+            error = "Ein Code ohne Server hat 16 Zeichen. Für einen kürzeren braucht die App die Adresse deines Servers."
+            return
+        }
+        busy = true
         scope.launch {
             try {
-                repo.pair(url, code)
+                if (direct != null) repo.pair(direct) else repo.pair(url, code)
             } catch (e: ApiException) {
                 error = if (e.status == 403) "Der Code stimmt nicht oder ist abgelaufen. Hol dir von Claude einen neuen." else e.message
+            } catch (e: NotWanted) {
+                error = e.message
             } catch (e: IOException) {
                 error = "Der Server ist nicht erreichbar. Prüf deine Verbindung und die Serveradresse."
             } finally {
@@ -97,7 +113,7 @@ fun PairScreen(repo: Repo, notice: String?) {
             OutlinedTextField(
                 value = code,
                 onValueChange = { typed ->
-                    code = typed.uppercase().filter { it in 'A'..'Z' || it in '0'..'9' }.take(CODE_LENGTH)
+                    code = typed.uppercase().filter { it in 'A'..'Z' || it in '0'..'9' }.take(DirectCode.LENGTH)
                     error = null
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -106,8 +122,8 @@ fun PairScreen(repo: Repo, notice: String?) {
                 isError = error != null,
                 supportingText = (error ?: notice)?.let { { Text(it) } },
                 textStyle = TextStyle(
-                    fontFamily = FontFamily.Monospace, fontSize = 24.sp,
-                    letterSpacing = 3.sp, textAlign = TextAlign.Center,
+                    fontFamily = FontFamily.Monospace, fontSize = 20.sp,
+                    letterSpacing = 1.sp, textAlign = TextAlign.Center,
                 ),
                 shape = RoundedCornerShape(16.dp),
                 visualTransformation = { groupCode(it.text) },
@@ -133,29 +149,28 @@ fun PairScreen(repo: Repo, notice: String?) {
             Button(
                 onClick = ::submit,
                 modifier = Modifier.fillMaxWidth().height(52.dp),
-                enabled = !busy && code.length == CODE_LENGTH,
+                enabled = !busy && isWhole,
                 shape = RoundedCornerShape(16.dp),
             ) {
                 if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                 else Text("Koppeln", fontSize = 16.sp)
             }
-            if (!editServer) {
-                TextButton(onClick = { editServer = true }, Modifier.align(Alignment.CenterHorizontally)) {
-                    Text("Anderer Server", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+            Column(Modifier.align(Alignment.CenterHorizontally), horizontalAlignment = Alignment.CenterHorizontally) {
+                TextButton(onClick = { runCatching { links.openUri(BuildConfig.PROJECT) } }) { Text("PC noch nicht eingerichtet? So geht’s", color = Pocket.AccentText) }
+                if (!editServer) TextButton(onClick = { editServer = true }) { Text("Eigener Server", color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
         }
     }
 }
 
-/** Shows ABCD2345 as "ABCD 2345" without putting the space into the value. */
+/** Shows ABCD2345EFGH as "ABCD 2345 EFGH" without putting the spaces into the value. */
 private fun groupCode(raw: String): TransformedText {
-    val shown = if (raw.length > 4) "${raw.take(4)} ${raw.drop(4)}" else raw
+    val shown = raw.chunked(4).joinToString(" ")
     return TransformedText(
         AnnotatedString(shown),
         object : OffsetMapping {
-            override fun originalToTransformed(offset: Int) = if (offset > 4) offset + 1 else offset
-            override fun transformedToOriginal(offset: Int) = if (offset > 4) offset - 1 else offset
+            override fun originalToTransformed(offset: Int) = if (offset == 0) 0 else offset + (offset - 1) / 4
+            override fun transformedToOriginal(offset: Int) = offset - offset / 5
         },
     )
 }

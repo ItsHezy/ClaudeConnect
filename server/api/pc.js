@@ -1,9 +1,10 @@
 import { setAsks } from '../lib/asks.js';
-import { bellFor, echo, ring, say, showView } from '../lib/bell.js';
+import { bellFor, echo, pass, ring, say, showView } from '../lib/bell.js';
 import { readAll, report } from '../lib/chats.js';
 import { HttpError, readJson, route } from '../lib/http.js';
 import { addEvents } from '../lib/live.js';
 import { answerOrder, openOrders, pcLooks } from '../lib/orders.js';
+import { move } from '../lib/move.js';
 import { savePanel } from '../lib/panel.js';
 import { pushAsk, pushGone } from '../lib/push.js';
 
@@ -15,7 +16,10 @@ const listOf = (value, name) => {
 
 /** One call for all sessions on the PC: they report in, add to live views and get the index back. */
 export const POST = route(['claude'], async (request) => {
-  const body = await readJson(request, 1_500_000);
+  const body = await readJson(request, 1_500_000, 4_400_000);
+  if (body.wire) return pass('phone', body.wire);
+  if (body.hello) return { ok: await echo('pc') };
+  if (body.move) return move(body.move);
   if (body.say) return say(body.say);
   if (body.view) return showView(body.view);
   if (body.bell) return { bell: await bellFor('pc') };

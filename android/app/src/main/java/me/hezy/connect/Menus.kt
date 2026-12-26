@@ -51,7 +51,27 @@ private val EFFORTS = listOf("low" to "Niedrig", "medium" to "Mittel", "high" to
 
 fun effortName(id: String) = EFFORTS.find { it.first == id }?.second.orEmpty()
 
-private const val ON_PC_NOW = "Der Chat ist gerade am PC offen. Was du hier wählst, gilt ab deiner nächsten Nachricht vom Handy."
+/** Bars that fill up with the effort, and a spark on top of the last one. */
+fun effortIcon(id: String): Int? = when (id) {
+    "low" -> R.drawable.ic_effort_low
+    "medium" -> R.drawable.ic_effort_medium
+    "high" -> R.drawable.ic_effort_high
+    "xhigh" -> R.drawable.ic_effort_xhigh
+    "max" -> R.drawable.ic_effort_max
+    else -> null
+}
+
+/** The model with the sign of its effort in front. [full]: also the name of the effort. */
+@Composable
+fun ModelPill(model: String, effort: String, full: Boolean = false, color: Color = Pocket.Dim, back: Color = Color.Transparent, onClick: () -> Unit) {
+    val level = effortName(effort)
+    Pill(
+        effortIcon(effort), if (full && level.isNotEmpty()) "$model · $level" else model, color = color, back = back, says = if (full || level.isEmpty()) null else "Aufwand: $level",
+        tint = if (effort == "max") Pocket.AccentText else color, onClick = onClick,
+    )
+}
+
+private const val ON_PC_NOW = "Der Chat ist gerade auch am PC offen. Was du hier wählst, gilt ab deiner nächsten Nachricht vom Handy."
 
 @Composable
 private fun Check(on: Boolean) {
@@ -108,7 +128,7 @@ fun ModelSheet(about: About?, model: String, effort: String, onPc: Boolean, onMo
         val efforts = models.find { it.id == bare }?.efforts ?: EFFORTS.map { it.first }
         if (efforts.isEmpty()) return@Sheet
         Label("Aufwand")
-        Choice(EFFORTS.filter { it.first in efforts }, effort, onPick = onEffort)
+        Choice(EFFORTS.filter { it.first in efforts }, effort, icon = ::effortIcon, onPick = onEffort)
         Hint("Mehr Aufwand denkt gründlicher nach, braucht länger und verbraucht mehr von deinem Limit.")
     }
 
@@ -125,7 +145,7 @@ fun <T> load(key: Any?, get: suspend () -> T) = produceState<Loaded<T>>(Loaded.W
     value = try {
         Loaded.Got(get())
     } catch (e: IOException) {
-        Loaded.Failed(if (e is Repo.Refused) e.message!! else "Der Server ist gerade nicht erreichbar.")
+        Loaded.Failed(if (e is Repo.Refused || e is PcAway) e.message!! else "Dein PC ist gerade nicht erreichbar.")
     }
 }
 

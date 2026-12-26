@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { bellFor, echo, touchView } from '../lib/bell.js';
+import { bellFor, echo, pass, touchView } from '../lib/bell.js';
 import { chatId, listAfter, readAll } from '../lib/chats.js';
 import { afterFrom, readJson, route } from '../lib/http.js';
 import { eventsAfter } from '../lib/live.js';
@@ -37,7 +37,8 @@ export const GET = route(['phone'], async (request) => {
 
 /** An order for the PC. The answer is fetched with ?order=<id>. Taps and keys for its browser go straight through. */
 export const POST = route(['phone'], async (request) => {
-  const body = await readJson(request);
+  const body = await readJson(request, 32_000, 4_400_000);
+  if (body.wire) return pass('pc', body.wire);
   if (body.look) return touchView(body.look);
   await giveOrder(body);
   return { ok: true };

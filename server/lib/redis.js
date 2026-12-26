@@ -1,9 +1,14 @@
-// Minimal Upstash Redis REST client. One command per call.
+// Minimal Upstash Redis REST client. One command per call. On the user's own PC the store there answers instead, see skill/text-me/home.mjs.
+
+let own = null;
+/** `run` takes a command as a list of strings. */
+export const useStore = (run) => (own = run);
 
 // These do no harm when they run twice, so a connection that breaks or hangs is no reason to give up.
 const AGAIN = new Set(['GET', 'MGET', 'HGET', 'HGETALL', 'LRANGE', 'LLEN', 'EXISTS', 'HSET']);
 
 export async function redis(...command) {
+  if (own) return own(command.map(String));
   const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
   if (!url || !token) throw new Error('Redis is not configured');

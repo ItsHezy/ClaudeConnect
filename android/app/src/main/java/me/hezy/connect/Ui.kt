@@ -121,13 +121,15 @@ fun Label(text: String, modifier: Modifier = Modifier) = Text(
     color = Pocket.Dim, fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
 )
 
-/** A small rounded button with a symbol, as below the text field on the PC. */
+/** A small rounded button with a symbol, as below the text field on the PC. [says]: what the symbol means, where the text does not say it. */
 @Composable
-fun Pill(icon: Int?, text: String, modifier: Modifier = Modifier, color: Color = Pocket.Dim, back: Color = Color.Transparent, onClick: () -> Unit) = Row(
+fun Pill(
+    icon: Int?, text: String, modifier: Modifier = Modifier, color: Color = Pocket.Dim, back: Color = Color.Transparent, says: String? = null, tint: Color = color, onClick: () -> Unit,
+) = Row(
     modifier.clip(RoundedCornerShape(10.dp)).background(back, RoundedCornerShape(10.dp)).clickable(role = Role.Button, onClick = onClick).heightIn(min = 40.dp).padding(horizontal = 9.dp),
     horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
 ) {
-    if (icon != null) Icon(painterResource(icon), null, Modifier.size(17.dp), tint = color)
+    if (icon != null) Icon(painterResource(icon), says, Modifier.size(17.dp), tint = tint)
     Text(text, color = color, fontSize = 13.5.sp, lineHeight = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
@@ -168,7 +170,7 @@ fun Toggle(icon: Int?, text: String, on: Boolean, note: String = "", enabled: Bo
 
 /** A few options next to each other, of which one is picked. */
 @Composable
-fun <T> Choice(options: List<Pair<T, String>>, now: T?, modifier: Modifier = Modifier, back: Color = Pocket.Back, onPick: (T) -> Unit) =
+fun <T> Choice(options: List<Pair<T, String>>, now: T?, modifier: Modifier = Modifier, back: Color = Pocket.Back, icon: (T) -> Int? = { null }, onPick: (T) -> Unit) =
     Row(modifier.fillMaxWidth().padding(horizontal = 12.dp).clip(RoundedCornerShape(12.dp)).background(back, RoundedCornerShape(12.dp)).padding(3.dp)) {
         options.forEach { (value, name) ->
             val on = value == now
@@ -176,6 +178,13 @@ fun <T> Choice(options: List<Pair<T, String>>, now: T?, modifier: Modifier = Mod
                 Modifier.weight(if (name.length > 7) 1.35f else 1f).clip(RoundedCornerShape(10.dp)).background(if (on) Pocket.Button else Color.Transparent, RoundedCornerShape(10.dp))
                     .selectable(on, role = Role.RadioButton) { if (!on) onPick(value) }.heightIn(min = 44.dp),
                 contentAlignment = Alignment.Center,
-            ) { Text(name, color = if (on) Pocket.Text else Pocket.Dim, fontSize = 13.sp, maxLines = 1, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal) }
+            ) {
+                val color = if (on) Pocket.Text else Pocket.Dim
+                val sign = icon(value)
+                Column(Modifier.padding(vertical = if (sign == null) 0.dp else 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (sign != null) Icon(painterResource(sign), null, Modifier.padding(bottom = 5.dp).size(19.dp), tint = color)
+                    Text(name, color = color, fontSize = 13.sp, maxLines = 1, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
+                }
+            }
         }
     }

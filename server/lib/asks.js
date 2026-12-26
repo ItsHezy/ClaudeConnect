@@ -4,7 +4,7 @@ import { redis } from './redis.js';
 
 // Permission prompts that are open on the PC. They live in the index, so polling them costs nothing extra.
 //   <chat>|asks     JSON list, written by the PC. An answered or closed prompt leaves the list.
-//   <chat>|a:<id>   "allow" or "deny", written by the phone. The first answer counts. For a question with choices it is
+//   <chat>|a:<id>   "allow", "always" or "deny", written by the phone. The first answer counts. For a question with choices it is
 //                   JSON instead: what was picked, by question.
 const INDEX = 'cc:index';
 const ID = /^[\w-]{16,64}$/;
@@ -32,6 +32,7 @@ export async function setAsks(known, asks) {
       id: a.id, at: Number(a.at) || 0, tool: text(a.tool, 80), title: text(a.title, 400), body: text(a.body, 7000),
       lang: text(a.lang, 20), cut: Boolean(a.cut), notify: Boolean(a.notify),
       ...(a.kind === 'plan' && { kind: 'plan' }),
+      ...(a.always && { always: text(a.always, 300) }), // What "always" would cover. Not every prompt offers it.
       ...(Array.isArray(a.questions) && { kind: 'question', questions: a.questions.slice(0, 4).map(question) }),
     };
   });
@@ -43,14 +44,14 @@ export async function setAsks(known, asks) {
   if (drop.length) await redis('HDEL', INDEX, ...drop);
   known.asks = next.map((n) => ({ ...n, answer: before.find((a) => a.id === n.id)?.answer ?? null }));
   return {
-    fresh: next.filter((n) => n.notify && !before.some((a) => a.id === n.id)),
+    fresh: next.filter((n) => n.notify && !before.some((a) => a.id === n.id && a.notify)),
     // Whoever answered on the phone knows already.
     gone: gone.filter((a) => a.notify && !a.answer).map((a) => a.id),
   };
 }
 
 /** The phone decides. Returns the answer that counts. */
-export async function answerAsk(known, id, allow, answers) {
+export async function answerAsk(known, id, allow, answers, always) {
   if (typeof id !== 'string' || !ID.test(id) || (answers === undefined && typeof allow !== 'boolean')) throw new HttpError(400, 'answer is invalid');
   const ask = known?.asks.find((a) => a.id === id);
   if (!ask) throw new HttpError(409, 'This was already answered on the PC');
@@ -58,6 +59,6 @@ export async function answerAsk(known, id, allow, answers) {
   // Only a question takes picked answers, and it takes no plain "allow".
   if ((answers !== undefined) !== (ask.kind === 'question' && allow !== false)) throw new HttpError(400, 'answer is invalid');
   const picked = answers && JSON.stringify(Object.fromEntries(ask.questions.map((q) => [q.question, text(answers[q.question], 2000)])));
-  const wish = picked ?? (allow ? 'allow' : 'deny');
+  const wish = picked ?? (allow ? (always === true && ask.always ? 'always' : 'allow') : 'deny');
   return (await redis('HSETNX', INDEX, field, wish)) ? wish : redis('HGET', INDEX, field);
 }

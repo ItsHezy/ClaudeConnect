@@ -97,17 +97,21 @@ private const val MOST = 10
 
 /** What the line below the text field shows and does. */
 class Controls(
-    val mode: String, val model: String,
+    val mode: String, val model: String, val effort: String,
     /** How full the context window is, or null in a new chat. */
     val fill: Float?,
     val onMode: () -> Unit, val onModel: () -> Unit, val onContext: () -> Unit,
 )
 
+/**
+ * The text field with everything around it. Without [controls] only for words, as in the side chat. [onAside]: "/btw" with a question, or
+ * with nothing to open the side chat.
+ */
 @Composable
 fun Composer(
-    hint: String, controls: Controls, canStop: Boolean, onStop: () -> Unit, commands: List<Command>?, onCommand: (Boolean) -> Unit,
+    hint: String, controls: Controls?, canStop: Boolean, onStop: () -> Unit, commands: List<Command>?, onCommand: (Boolean) -> Unit,
     start: String = "", enabled: Boolean = true, enterSends: Boolean = false, speech: String = "de-DE",
-    onSpeech: (String) -> Unit = {}, onSend: (String, List<Uri>) -> Unit,
+    onSpeech: (String) -> Unit = {}, given: Shared? = null, onTaken: () -> Unit = {}, onAside: ((String) -> Unit)? = null, onSend: (String, List<Uri>) -> Unit,
 ) {
     var input by rememberSaveable(start, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(start, TextRange(start.length))) }
     val text = input.text
@@ -115,6 +119,14 @@ fun Composer(
     val command = text.takeIf { it.startsWith("/") && it.none(Char::isWhitespace) }?.drop(1)
     LaunchedEffect(command != null) { onCommand(command != null) }
     var picked by rememberSaveable { mutableStateOf(emptyList<Uri>()) }
+    // From another app. What was typed before stays in front of it.
+    LaunchedEffect(given) {
+        if (given == null) return@LaunchedEffect
+        val whole = listOf(input.text.trimEnd(), given.text).filter { it.isNotEmpty() }.joinToString("\n").take(8000)
+        input = TextFieldValue(whole, TextRange(whole.length))
+        picked = (picked + given.files).distinct().take(MOST)
+        onTaken()
+    }
     val ready = enabled && (text.isNotBlank() || picked.isNotEmpty())
     // As in Claude Code: with nothing typed, the button stops Claude.
     val stop = canStop && text.isBlank() && picked.isEmpty()
@@ -162,13 +174,25 @@ fun Composer(
     fun submit() {
         if (!ready) return
         dictation.end()
+        val aside = if (onAside == null) null else asideIn(text)
+        if (aside != null) {
+            // Pictures wait here for the next text to the chat itself.
+            onAside!!(aside)
+            input = TextFieldValue()
+            return
+        }
         onSend(text, picked)
         input = TextFieldValue()
         picked = emptyList()
     }
 
     Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))) {
-        if (command != null) Commands(command, commands) { input = TextFieldValue("/$it ", TextRange(it.length + 2)) }
+        if (command != null && controls != null) Commands(command, if (onAside == null) emptyList() else listOf(BTW), commands) {
+            if (onAside != null && it == BTW.name) {
+                input = TextFieldValue()
+                onAside("")
+            } else input = TextFieldValue("/$it ", TextRange(it.length + 2))
+        }
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 10.dp).padding(top = 6.dp, bottom = 10.dp).clip(RoundedCornerShape(20.dp))
                 .background(Pocket.Card, RoundedCornerShape(20.dp)).border(1.dp, Pocket.CardEdge, RoundedCornerShape(20.dp)),
@@ -205,10 +229,12 @@ fun Composer(
                 },
             )
             Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                AttachButton { picked = (picked + it).distinct().take(MOST) }
-                val mode = modeOf(controls.mode)
-                IconButton(controls.onMode, Modifier.size(40.dp)) {
-                    Icon(painterResource(mode.icon), "Berechtigungsmodus: ${mode.name}", Modifier.size(20.dp), tint = if (controls.mode == "bypassPermissions") Pocket.Amber else Pocket.Dim)
+                if (controls != null) {
+                    AttachButton { picked = (picked + it).distinct().take(MOST) }
+                    val mode = modeOf(controls.mode)
+                    IconButton(controls.onMode, Modifier.size(40.dp)) {
+                        Icon(painterResource(mode.icon), "Berechtigungsmodus: ${mode.name}", Modifier.size(20.dp), tint = if (controls.mode == "bypassPermissions") Pocket.Amber else Pocket.Dim)
+                    }
                 }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
                     if (dictation.on) {
@@ -218,9 +244,9 @@ fun Composer(
                             onSpeech(other)
                             dictation.switch(other)
                         }
-                    } else Pill(null, controls.model, onClick = controls.onModel)
+                    } else if (controls != null) ModelPill(controls.model, controls.effort, onClick = controls.onModel)
                 }
-                if (controls.fill != null) Ring(controls.fill, controls.onContext)
+                if (controls?.fill != null) Ring(controls.fill, controls.onContext)
                 MicButton(dictation.on, { dictation.level }) {
                     if (dictation.on) dictation.stop()
                     else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) dictate()
@@ -270,10 +296,10 @@ private fun Ring(fill: Float, onClick: () -> Unit) = Box(
 }
 
 @Composable
-private fun Commands(typed: String, all: List<Command>?, onPick: (String) -> Unit) {
+private fun Commands(typed: String, own: List<Command>, all: List<Command>?, onPick: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val fits = remember(typed, all) {
-        all.orEmpty().filter { it.name.contains(typed, ignoreCase = true) }.sortedByDescending { it.name.startsWith(typed, ignoreCase = true) }
+    val fits = remember(typed, own, all) {
+        (own + all.orEmpty()).distinctBy { it.name }.filter { it.name.contains(typed, ignoreCase = true) }.sortedByDescending { it.name.startsWith(typed, ignoreCase = true) }
     }
     if (fits.isEmpty()) {
         if (all == null) {
@@ -293,6 +319,7 @@ private fun Commands(typed: String, all: List<Command>?, onPick: (String) -> Uni
                 }
             }
         }
+        if (all == null) item { Text("Lade die anderen vom PC…", Modifier.padding(start = 16.dp, top = 4.dp, bottom = 12.dp), color = colors.onSurfaceVariant, fontSize = 12.sp) }
     }
 }
 

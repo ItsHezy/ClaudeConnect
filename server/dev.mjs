@@ -3,71 +3,19 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname } from 'node:path';
-import * as webpush from 'web-push';
+import { generateKeys } from './lib/webpush.js';
+import { openStore } from '../skill/text-me/store.mjs';
 
 const VERCEL = JSON.parse(readFileSync(new URL('vercel.json', import.meta.url)));
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.mjs': 'text/javascript', '.md': 'text/markdown; charset=utf-8', '.svg': 'image/svg+xml' };
 const ROUTES = ['messages', 'sync', 'chat', 'ask', 'pc', 'file', 'push', 'status', 'pair/start', 'pair/finish', 'pair/remove', 'together'];
 
-export function memoryRedis() {
-  const data = new Map();
+/** The database of the PC without its file, plus the calls that pass through Upstash. */
+export async function memoryRedis() {
+  const store = await openStore();
   const users = new Map(); // Made with ACL: what each may listen to, by token.
   const ears = new Set();
-  const live = (key) => {
-    const entry = data.get(key);
-    if (entry?.until && entry.until <= Date.now()) data.delete(key);
-    return data.get(key);
-  };
-  const slice = (list, a, b) => {
-    const start = a < 0 ? Math.max(0, list.length + a) : a;
-    const end = b < 0 ? list.length + b : b;
-    return list.slice(start, end + 1);
-  };
-  const run = {
-    GET: (k) => live(k)?.value ?? null,
-    SET: (k, value, ex, sec) => {
-      data.set(k, { value, until: ex === 'EX' ? Date.now() + sec * 1000 : 0 });
-      return 'OK';
-    },
-    MGET: (...keys) => keys.map((k) => run.GET(k)),
-    GETDEL: (k) => {
-      const value = run.GET(k);
-      data.delete(k);
-      return value;
-    },
-    EXISTS: (k) => (live(k) ? 1 : 0),
-    DEL: (...keys) => keys.filter((k) => live(k) && data.delete(k)).length,
-    INCR: (k) => {
-      const value = String(Number(live(k)?.value ?? 0) + 1);
-      data.set(k, { until: 0, ...live(k), value });
-      return Number(value);
-    },
-    HINCRBY: (k, f, by) => {
-      const value = Number(run.HGET(k, f) ?? 0) + Number(by);
-      run.HSET(k, f, String(value));
-      return value;
-    },
-    EXPIRE: (k, sec) => (live(k) ? ((live(k).until = Date.now() + sec * 1000), 1) : 0),
-    HSET: (k, ...pairs) => {
-      if (!live(k)) data.set(k, { value: new Map(), until: 0 });
-      for (let i = 0; i < pairs.length; i += 2) live(k).value.set(pairs[i], pairs[i + 1]);
-      return pairs.length / 2;
-    },
-    HSETNX: (k, f, v) => (live(k)?.value.has(f) ? 0 : run.HSET(k, f, v)),
-    HGET: (k, f) => live(k)?.value.get(f) ?? null,
-    HDEL: (k, ...fields) => fields.filter((f) => live(k)?.value.delete(f)).length,
-    HGETALL: (k) => [...(live(k)?.value ?? [])].flat(),
-    LLEN: (k) => live(k)?.value.length ?? 0,
-    LRANGE: (k, a, b) => slice(live(k)?.value ?? [], Number(a), Number(b)),
-    LTRIM: (k, a, b) => {
-      if (live(k)) live(k).value = slice(live(k).value, Number(a), Number(b));
-      return 'OK';
-    },
-    RPUSH: (k, ...v) => {
-      if (!live(k)) data.set(k, { value: [], until: 0 });
-      return live(k).value.push(...v);
-    },
-  };
+  const run = {};
   run.PUBLISH = (channel, text) => [...ears].filter((e) => e.channel === channel).map((e) => e.hear(text)).length;
   run.ACL = (what, user, ...rules) => {
     if (what === 'GENTOKEN') return `secret-of-${user}`;
@@ -79,7 +27,7 @@ export function memoryRedis() {
     users.set(`token-of-${user}`, rules.find((r) => r.startsWith('&')).slice(1));
     return 'OK';
   };
-  const execute = ([name, ...args]) => run[name](...args);
+  const execute = ([name, ...args]) => (run[name] ? run[name](...args) : store([name, ...args]));
   execute.listen = (channel, token, hear, end) => {
     if (users.get(token) !== channel) return null;
     const ear = { channel, token, hear, end };
@@ -90,7 +38,7 @@ export function memoryRedis() {
 }
 
 export async function startDev({ port = 0, redisPort = 0, env = {} } = {}) {
-  const execute = memoryRedis();
+  const execute = await memoryRedis();
   const body = async (req) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -121,6 +69,8 @@ export async function startDev({ port = 0, redisPort = 0, env = {} } = {}) {
     await Promise.all(ROUTES.map(async (name) => [`/api/${name}`, await import(`./api/${name}.js`)])),
   );
   const api = createServer(async (req, res) => {
+    // DEV_LAG: as many milliseconds as the way through the internet takes.
+    if (process.env.DEV_LAG) await new Promise((done) => setTimeout(done, Number(process.env.DEV_LAG)));
     const url = new URL(req.url, 'http://localhost');
     // What vercel.json does online: the page's own API path, static files and headers.
     const action = /^\/together\/api\/([^/]+)$/.exec(url.pathname)?.[1];
@@ -136,6 +86,11 @@ export async function startDev({ port = 0, redisPort = 0, env = {} } = {}) {
         for (const h of rule.headers) res.setHeader(h.key, h.value);
       }
       return res.writeHead(200, { 'content-type': TYPES[extname(name)] }).end(readFileSync(file));
+    }
+    // What the app loads to update itself.
+    if (/^\/(version\.json|claude-connect\.apk)$/.test(url.pathname)) {
+      const file = new URL(`public${url.pathname}`, import.meta.url);
+      return existsSync(file) ? res.writeHead(200).end(readFileSync(file)) : res.writeHead(404).end();
     }
     const handler = handlers[url.pathname]?.[req.method];
     if (!handler) return res.writeHead(handlers[url.pathname] ? 405 : 404).end();
@@ -157,7 +112,7 @@ if (import.meta.main) {
   const file = new URL('../.local/dev.json', import.meta.url);
   if (!existsSync(file)) {
     mkdirSync(new URL('.', file), { recursive: true });
-    const { publicKey, privateKey } = webpush.generateVAPIDKeys();
+    const { publicKey, privateKey } = generateKeys();
     writeFileSync(file, JSON.stringify({
       CLAUDE_TOKEN: randomBytes(32).toString('base64url'),
       VAPID_PUBLIC_KEY: publicKey,

@@ -17,6 +17,12 @@ class ConnectPushService : PushService() {
         // Anything we could not decrypt did not come from our server.
         if (!message.decrypted || !repo.state.value.paired) return
         val json = runCatching { JSONObject(String(message.content)) }.getOrNull() ?: return
+        // The PC was off or asleep and is back. Nobody needs to know, but what waited for it can go out now.
+        if (json.optBoolean("back")) {
+            json.optJSONArray("doors")?.let { repo.wire.learn(it.strings(), json.optLong("at")) }
+            if (repo.waiting) repo.scope.launch { repo.sync(null) }
+            return
+        }
         val chat = json.optString("chat").takeIf(Chat.ID::matches) ?: return
         val title = json.getString("title")
         json.optJSONArray("gone")?.let { ids -> repeat(ids.length()) { Notifications.clearAsk(this, ids.getString(it)) } }

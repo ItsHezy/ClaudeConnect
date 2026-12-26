@@ -10,9 +10,12 @@ export class HttpError extends Error {
 export const json = (body, status = 200) =>
   Response.json(body, { status, headers: { 'cache-control': 'no-store' } });
 
-export async function readJson(request, max = 32_000) {
+const WIRE = '{"wire":"'; // How a sealed packet between phone and PC starts, see `pass` in bell.js.
+
+/** `sealed`: how long such a packet may be, where it is allowed at all. */
+export async function readJson(request, max = 32_000, sealed = max) {
   const raw = await request.text();
-  if (raw.length > max) throw new HttpError(413, 'Body too large');
+  if (raw.length > (raw.startsWith(WIRE) ? sealed : max)) throw new HttpError(413, 'Body too large');
   try {
     const body = JSON.parse(raw);
     if (body && typeof body === 'object' && !Array.isArray(body)) return body;

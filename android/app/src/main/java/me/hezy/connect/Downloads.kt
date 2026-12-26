@@ -63,6 +63,9 @@ class Downloads(private val context: Context, private val repo: Repo) {
 
     private val jobs = ConcurrentHashMap<String, Job>()
 
+    /** Something is on its way. */
+    val busy get() = _all.value.values.any { it is Load.Running }
+
     /** Across all files, because the line does not get wider with more of them. */
     private val lanes = Semaphore(4)
 

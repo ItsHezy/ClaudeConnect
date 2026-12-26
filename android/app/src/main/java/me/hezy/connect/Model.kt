@@ -80,6 +80,8 @@ data class Ask(
     /** [body] is not all of it. */
     val cut: Boolean,
     val questions: List<Question>,
+    /** What Claude could do from now on without asking, or empty when that is not on offer. */
+    val always: String,
     /** What the user decided here, or null while that is open. An answered question counts as allowed. */
     val allowed: Boolean?,
 ) {
@@ -98,6 +100,7 @@ data class Ask(
                     q.optJSONArray("options").map { Option(it.getString("label"), it.optString("text")) },
                 )
             },
+            always = json.optString("always"),
             allowed = if (json.isNull("answer")) null else json.optString("answer").let { if (it.isEmpty()) null else it != "deny" },
         )
     }
@@ -231,6 +234,21 @@ data class Change(val path: String, val kind: String, val add: Int, val del: Int
 
 data class Command(val name: String, val text: String)
 
+/** A question in the side chat of a chat, and what came back: an [answer], or a [problem]. */
+data class Aside(val id: String, val question: String, val at: Long, val answer: String? = null, val problem: String? = null) {
+    val waits get() = answer == null && problem == null
+
+    fun toJson(): JSONObject = JSONObject().put("id", id).put("question", question).put("at", at).put("answer", answer).put("problem", problem)
+
+    companion object {
+        /** One without an answer was still on its way when the app ended. */
+        fun from(json: JSONObject): Aside {
+            val answer = json.optString("answer").ifEmpty { null }
+            return Aside(json.getString("id"), json.getString("question"), json.getLong("at"), answer, if (answer != null) null else json.optString("problem").ifEmpty { "Die Antwort ist nicht mehr angekommen." })
+        }
+    }
+}
+
 /** Something that goes on in the background of a chat. [end] is 0 while it runs. */
 data class Task(val id: String, val name: String, val agent: Boolean, val state: String, val at: Long, val end: Long)
 
@@ -247,12 +265,32 @@ data class Commit(val id: String, val title: String, val by: String, val at: Lon
 /** [lost]: when the PC lost its line to the server during the last day. */
 data class Health(
     val name: String, val claude: String, val version: Int, val since: Long, val bell: Boolean, val open: Int, val free: Long, val memory: Long, val lost: List<Long>,
+    /** When the phone speaks up about what was started at the PC. Empty when the PC does not know that yet. */
+    val done: String,
+    /** Percent of the whole processor that Claude Connect has used since it started. */
+    val cpu: Double?,
+    /** The PC can be reached straight from outside. */
+    val reachable: Boolean,
 ) {
     companion object {
         fun from(json: JSONObject) = Health(
             json.optString("pc"), json.optString("claude"), json.optInt("version"), json.optLong("since"), json.optBoolean("bell"), json.optInt("open"),
             json.optLong("free"), json.optLong("memory"), json.optJSONArray("lost").map { it.getLong("at") },
+            json.optString("done"), if (json.has("cpu")) json.getDouble("cpu") else null,
+            json.optJSONObject("home")?.optBoolean("open") == true,
         )
+    }
+}
+
+/** Something from another app. */
+data class Shared(val text: String, val files: List<android.net.Uri>)
+
+/** One place where the words of a search were said. */
+data class Hit(val chat: String, val at: Long, val fromClaude: Boolean, val text: String)
+
+data class Found(val hits: List<Hit>, val more: Boolean) {
+    companion object {
+        fun from(json: JSONObject) = Found(json.optJSONArray("hits").map { Hit(it.getString("chat"), it.optLong("at"), it.optString("from") == "claude", it.getString("text")) }, json.optBoolean("more"))
     }
 }
 
@@ -383,6 +421,8 @@ data class AppState(
     val events: Map<String, List<Event>> = emptyMap(),
     val writing: Writing? = null,
     val options: Options = Options(),
+    /** Side chats by the chat they belong to. */
+    val asides: Map<String, List<Aside>> = emptyMap(),
     /** Side panels by chat. Only kept while the app runs. */
     val panels: Map<String, Panel> = emptyMap(),
     /** Id of the chat on screen. Null shows the start of a new one. */
@@ -392,16 +432,21 @@ data class AppState(
     /** The first text of a chat that could not be opened, to try again. */
     val returned: String? = null,
     val link: Link = Link.Connecting,
+    /** The PC itself is on the line. Somebody new has no chats that could tell. */
+    val joined: Boolean = false,
     /** The phone has a network. */
     val online: Boolean = true,
     val pushFailed: Boolean = false,
     val notice: String? = null,
     /** Name of a newer version of this app, if there is one. */
     val update: String? = null,
+    /** What another app has shared, until the user has picked a chat, and then until the text field has taken it. */
+    val shared: Shared? = null, val draft: Shared? = null,
 ) {
     fun chat(id: String?) = chats.find { it.id == id }
-    val reachable get() = link == Link.Online && chats.any { it.presence != Presence.Away }
+    val reachable get() = link == Link.Online && (joined || chats.any { it.presence != Presence.Away })
     fun talk(id: String?) = talks[id] ?: Talk()
     fun withTalk(id: String, change: (Talk) -> Talk) = copy(talks = talks + (id to change(talk(id))))
+    fun withAsides(id: String, change: (List<Aside>) -> List<Aside>) = change(asides[id].orEmpty()).let { copy(asides = if (it.isEmpty()) asides - id else asides + (id to it)) }
     fun withChat(id: String, change: (Chat) -> Chat) = copy(chats = chats.map { if (it.id == id) change(it) else it })
 }

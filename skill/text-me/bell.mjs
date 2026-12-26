@@ -1,6 +1,6 @@
 // Hears at once when the phone has something for this PC, instead of asking every few seconds. The server hands out a key that can only
 // listen (server/lib/bell.js). Without it everything still works, just slower.
-import { api, note, sleep } from './lib.mjs';
+import { cloud, hasCloud, note, sleep } from './lib.mjs';
 
 const ASLEEP = 30_000; // A timer that comes this late means that the PC slept. Its line is gone then, even if it does not know yet.
 const LONGEST = 15_000; // Between two tries to get the line back.
@@ -11,6 +11,7 @@ const LONGEST = 15_000; // Between two tries to get the line back.
  * `prove(since)`: the server has called out an echo after `since`. If it does not arrive, the line is dead. `lost()`: how often that happened.
  */
 export function bell(onRing, { patience = 4000, onWord = () => {} } = {}) {
+  if (!hasCloud()) return { on: () => false, again() {}, doubt: () => false, async prove() {}, lost: () => [] };
   let on = false;
   let line = null;
   let heardAt = 0;
@@ -39,7 +40,7 @@ export function bell(onRing, { patience = 4000, onWord = () => {} } = {}) {
       line = new AbortController();
       let why = 'Ende';
       try {
-        const { bell: at } = await api('POST', 'pc', { bell: true }, 1);
+        const { bell: at } = await cloud('POST', 'pc', { bell: true }, 1);
         if (!at) {
           pause = 10 * 60_000;
           continue;

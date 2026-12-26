@@ -1,5 +1,10 @@
-import * as webpush from 'web-push';
 import { redis } from './redis.js';
+import { sendNotification } from './webpush.js';
+
+let own = null;
+/** Keys that are not in the environment. */
+export const useKeys = (keys) => (own = keys);
+export const publicKey = () => own?.publicKey ?? process.env.VAPID_PUBLIC_KEY;
 
 // The app always registers with Google's push service, so nothing else is accepted.
 export const isPushEndpoint = (value) => {
@@ -48,7 +53,10 @@ export const pushAsk = (chat, ask) =>
 /** These prompts were answered on the PC, so their notifications can go. */
 export const pushGone = (chat, ids) => push({ ...NO_MESSAGE, chat: chat.id, title: '', gone: ids }, { TTL: 3600, urgency: 'normal' });
 
-async function push(payload, options, send = webpush.sendNotification) {
+/** The PC was off and is back, or can now be reached at other addresses. Without a word to the user, the app sends what waited for it. */
+export const pushBack = (doors) => push({ back: true, ...(doors && { doors, at: Date.now() }) }, { TTL: doors ? WEEK : 3600, urgency: 'high' });
+
+async function push(payload, options, send = sendNotification) {
   try {
     const raw = await redis('GET', 'cc:push');
     if (!raw) return 'no-device';
@@ -64,8 +72,8 @@ async function push(payload, options, send = webpush.sendNotification) {
           timeout: 8000,
           vapidDetails: {
             subject: process.env.VAPID_SUBJECT || 'mailto:connect@example.com',
-            publicKey: process.env.VAPID_PUBLIC_KEY,
-            privateKey: process.env.VAPID_PRIVATE_KEY,
+            publicKey: publicKey(),
+            privateKey: own?.privateKey ?? process.env.VAPID_PRIVATE_KEY,
           },
         },
       );

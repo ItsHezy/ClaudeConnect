@@ -65,6 +65,7 @@ fun ChatScreen(repo: Repo, state: AppState, notificationsAllowed: Boolean) {
     // Opened from the side panel.
     var agent by rememberSaveable(chat?.id) { mutableStateOf<String?>(null) }
     var task by rememberSaveable(chat?.id) { mutableStateOf<String?>(null) }
+    var aside by rememberSaveable(chat?.id) { mutableStateOf(false) }
     var menu by rememberSaveable { mutableStateOf<Menu?>(null) }
     var renaming by remember { mutableStateOf<Chat?>(null) }
     var unpairing by remember { mutableStateOf(false) }
@@ -91,8 +92,9 @@ fun ChatScreen(repo: Repo, state: AppState, notificationsAllowed: Boolean) {
             scrimColor = Color.Black.copy(alpha = 0.5f),
             drawerContent = {
                 Sidebar(
-                    state,
+                    repo, state,
                     onOpen = { id ->
+                        focus.clearFocus()
                         repo.open(id)
                         scope.launch { drawer.close() }
                     },
@@ -123,17 +125,23 @@ fun ChatScreen(repo: Repo, state: AppState, notificationsAllowed: Boolean) {
                                 state.reachable, onTakeOver = { repo.scope.launch { repo.sendNow(chat.id) } }, Modifier.weight(1f),
                             )
                             Column(bar) {
-                                AskCard(chat.asks) { ask, allow, picked -> repo.scope.launch { repo.answer(chat.id, ask.id, allow, picked) } }
+                                AskCard(chat.asks) { ask, allow, picked, always -> repo.scope.launch { repo.answer(chat.id, ask.id, allow, picked, always) } }
                                 val info = chat.info
+                                state.asides[chat.id]?.lastOrNull()?.let { SideChatLine(it, { aside = true }) { repo.dropAsides(chat.id) } }
                                 Composer(
                                     hint = if (chat.asks.any { it.allowed == null && it.kind != AskKind.Permission }) "Eigene Antwort" else "Antworte oder gib eine neue Aufgabe",
                                     controls = Controls(
                                         info?.mode ?: "default", info?.model?.let { id -> state.about?.models?.find { it.id == id.substringBefore('[') }?.name ?: modelName(id) }.orEmpty(),
-                                        info?.fill ?: 0f, { menu = Menu.Mode }, { menu = Menu.Model }, { menu = Menu.Context },
+                                        info?.effort.orEmpty(), info?.fill ?: 0f, { menu = Menu.Mode }, { menu = Menu.Model }, { menu = Menu.Context },
                                     ),
                                     canStop = chat.presence == Presence.Busy, onStop = { repo.scope.launch { repo.stop(chat.id) } },
                                     commands = state.panels[chat.id]?.commands, onCommand = { typing = it }, enterSends = state.options.enterSends, speech = state.options.speech,
-                                    onSpeech = { speech -> repo.setOptions { it.copy(speech = speech) } },
+                                    onSpeech = { speech -> repo.setOptions { it.copy(speech = speech) } }, given = state.draft, onTaken = repo::draftTaken,
+                                    onAside = { question ->
+                                        focus.clearFocus()
+                                        if (question.isNotEmpty()) repo.aside(chat.id, question)
+                                        aside = true
+                                    },
                                 ) { text, picked -> repo.scope.launch { repo.send(chat.id, text, picked) } }
                             }
                         }
@@ -179,12 +187,14 @@ fun ChatScreen(repo: Repo, state: AppState, notificationsAllowed: Boolean) {
         shown?.agents?.find { it.id == agent }?.let { a -> AgentSheet(repo, chat.id, a, shown.tasks.any { it.id == a.id }) { agent = null } }
         shown?.tasks?.find { it.id == task }?.let { TaskSheet(repo, chat.id, it) { task = null } }
     }
+    if (aside && chat != null) SideChat(repo, state, chat) { aside = false }
     renaming?.let { c ->
         NameDialog("Umbenennen", c.title, "Speichern", { renaming = null }) { title ->
             renaming = null
             repo.scope.launch { repo.rename(c.id, title) }
         }
     }
+    state.shared?.let { ShareSheet(state, it, repo::takeShared, repo::dropShared) }
     if (unpairing) UnpairDialog(repo) { unpairing = false }
     if (files && chat != null) PcFiles(repo, chat.id) { files = false }
 }
@@ -226,12 +236,12 @@ private fun Banners(repo: Repo, state: AppState, notificationsAllowed: Boolean) 
         state.notice != null -> Banner(state.notice, "OK", repo::dismissNotice)
         !notificationsAllowed -> Banner("Benachrichtigungen sind aus, du bekommst nichts mit.", "Einschalten", context::openNotificationSettings)
         state.pushFailed -> Banner("Push geht gerade nicht. Neues kommt nur an, solange die App offen ist.", "Nochmal", repo::registerPush)
-        state.update != null -> Banner("Version ${state.update} ist da.", "Laden") { context.openPage(repo.downloadPage) }
+        state.update != null -> UpdateBanner(repo, state.update)
     }
 }
 
 @Composable
-private fun Banner(text: String, action: String, onClick: () -> Unit) = Row(
+fun Banner(text: String, action: String, onClick: () -> Unit) = Row(
     Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF3A2A20), RoundedCornerShape(12.dp)).padding(start = 14.dp, end = 4.dp),
     verticalAlignment = Alignment.CenterVertically,
 ) {

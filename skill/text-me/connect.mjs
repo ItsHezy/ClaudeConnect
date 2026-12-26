@@ -3,8 +3,9 @@
 // Every Claude Code session is one chat in the app.
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { readable, upload } from './files.mjs';
-import { allowWake, api, CHAT, chatInfo, ensureKeeper, Problem, readState, refresh, sleep, wakeAllowed, writeState } from './lib.mjs';
+import { allowWake, api, CHAT, chatInfo, cloud, config, CONFIG, ensureKeeper, hasCloud, isDoorOpen, Problem, readState, refresh, sleep, wakeAllowed, writeState } from './lib.mjs';
 
 function chat() {
   if (!CHAT) throw new Problem('This only works inside a Claude Code session');
@@ -49,6 +50,18 @@ async function markRead(id) {
 
 const when = (at) => new Date(at).toLocaleString();
 const show = (m) => console.log(`[${when(m.at)}] ${m.from === 'claude' ? 'Claude' : 'User'}: ${m.text}${m.file ? ` [${m.file.name}]` : ''}`);
+
+/** Phone and PC in the same network, with nothing in between. */
+async function pairStraight(args) {
+  const { directCode, mainAddress, PORT } = await import('./home.mjs');
+  const flag = args.indexOf('--address');
+  const address = flag >= 0 ? args[flag + 1] ?? '' : await mainAddress();
+  if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(address) || address.split('.').some((n) => n > 255)) throw new Problem(flag >= 0 ? '--address needs an IPv4 address' : 'This PC is not in a network');
+  for (let i = 0; i < 40 && !isDoorOpen(); i++) await sleep(250);
+  if (!isDoorOpen()) throw new Problem(`Claude Connect cannot use port ${config().home.port ?? PORT} of this PC. Another program may have it. More at the end of ${join(dirname(CONFIG), 'state', 'line.log')}`);
+  console.log(`Pairing code: ${directCode(address).replace(/(.{4})(?=.)/g, '$1 ')}`);
+  console.log(`Type it into the app within 10 minutes, with the phone in the same network as this PC (${address}). Pairing replaces any phone paired before.`);
+}
 
 const commands = {
   async send(args) {
@@ -117,7 +130,13 @@ const commands = {
     const s = await api('GET', 'status');
     console.log(s.paired ? `Paired: ${s.device.name}, since ${when(s.device.pairedAt)}` : 'No phone paired.');
     if (s.paired) console.log(s.push ? 'Notifications: registered' : 'Notifications: not registered yet');
-    const live = readState(chat(), 'live');
+    const { home } = config();
+    if (home?.key) {
+      const { numberOf } = await import('./wire.mjs');
+      console.log(`Security number: ${numberOf(Buffer.from(home.key, 'base64url'))} (the app shows the same one under Settings, "Sicherheitsnummer und Zugang")`);
+    }
+    if (!CHAT) return; // Somebody looks from a terminal.
+    const live = readState(CHAT, 'live');
     console.log(Date.now() - (live?.at ?? 0) < 45_000 ? 'This chat is listening for texts.' : 'This chat is NOT listening for texts.');
   },
   /** Whether a text may open a chat that is closed on the PC. */
@@ -127,14 +146,28 @@ const commands = {
     if (to === 'on') ensureKeeper();
     console.log(`Texts ${wakeAllowed() ? 'open' : 'do not open'} chats that are closed on this PC.`);
   },
-  async pair() {
-    const { code, expiresIn } = await api('POST', 'pair/start');
-    console.log(`Pairing code: ${code.slice(0, 4)} ${code.slice(4)}`);
+  async pair(args) {
+    ensureKeeper(); // It is the one that gets to know the phone.
+    if (!hasCloud()) return pairStraight(args);
+    const { hash, code: mine } = (await import('./home.mjs')).newCode();
+    const { code: theirs, expiresIn } = await cloud('POST', 'pair/start', { hash });
+    // A server from before version 3 makes the code itself.
+    console.log(`Pairing code: ${(theirs ?? mine).replace(/(.{4})(?=.)/g, '$1 ')}`);
     console.log(`Type it into the app within ${expiresIn / 60} minutes. Pairing replaces any phone paired before.`);
   },
   async unpair() {
     await api('POST', 'pair/remove');
     console.log('Phone unpaired.');
+  },
+  /** Together is a page of its own on the same server. Whoever runs this server is admin there. */
+  async 'together-admin'([name = '']) {
+    if (name === 'off') {
+      await cloud('POST', 'together?action=ticket', { drop: true });
+      return console.log('No device is admin of the Together rooms any more.');
+    }
+    if (!name) throw new Problem('Usage: connect.mjs together-admin <name in the rooms> | off');
+    const { ticket, expiresIn } = await cloud('POST', 'together?action=ticket', { name });
+    console.log(`Opens once, within ${expiresIn / 3600} hours, and makes that browser admin of all Together rooms:\n${process.env.TOGETHER_URL || 'https://www.hezy.me/together'}#admin=${ticket}`);
   },
 };
 

@@ -8,7 +8,7 @@ export const POST = route(['phone'], async (request) => {
   const body = await readJson(request);
   const chat = chatId(body.chat);
   const known = (await readIndex()).find((c) => c.id === chat);
-  const answer = await answerAsk(known, body.id, body.allow, body.answers);
+  const answer = await answerAsk(known, body.id, body.allow, body.answers, body.always);
   await ring('pc');
   return { answer };
 });

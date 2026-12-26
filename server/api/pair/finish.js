@@ -1,6 +1,7 @@
 import { forgetPhone, newToken, normalizeCode, sameHash, sha256 } from '../../lib/auth.js';
 import { dropBell } from '../../lib/bell.js';
 import { HttpError, readJson, route } from '../../lib/http.js';
+import { publicKey } from '../../lib/push.js';
 import { redis } from '../../lib/redis.js';
 
 const MAX_TRIES = 10;
@@ -27,5 +28,5 @@ export const POST = route(null, async (request) => {
   await redis('SET', 'cc:phone', JSON.stringify({ tokenHash: sha256(token), name, pairedAt: Date.now() }));
   forgetPhone();
   await dropBell('phone');
-  return { token, vapid: process.env.VAPID_PUBLIC_KEY };
+  return { token, vapid: publicKey() };
 });

@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Claude Connect</string>
+    <string name="share_label">An Claude schicken</string>
 </resources>

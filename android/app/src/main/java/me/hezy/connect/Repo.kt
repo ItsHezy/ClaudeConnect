@@ -14,6 +14,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
@@ -24,6 +25,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
@@ -45,6 +47,7 @@ class Repo(private val context: Context) {
     private val index = File(context.filesDir, "chats.json")
     private val talkDir = File(context.filesDir, "chats")
     private val eventDir = File(context.filesDir, "events")
+    private val asideDir = File(context.filesDir, "asides")
     private val syncLock = Mutex()
     private val saveLock = Mutex()
     private val _state = MutableStateFlow(load())
@@ -71,7 +74,23 @@ class Repo(private val context: Context) {
             if (on && !field) visibleSince = SystemClock.elapsedRealtime()
             field = on
             if (!on && waiting) SendJob.plan(context)
+            if (!on) rest()
         }
+
+    private var resting: Job? = null
+
+    /** Closes the line to the PC once nobody has needed it for a while. */
+    @Synchronized
+    private fun rest() {
+        resting?.cancel()
+        resting = scope.launch {
+            delay(30_000)
+            if (!visible && !downloads.busy) wire.close()
+        }
+    }
+
+    /** The encrypted line to the PC. */
+    val wire = Wire(prefs, scope, ::web, ::heard)
 
     @Volatile
     private var visibleSince = 0L
@@ -87,10 +106,24 @@ class Repo(private val context: Context) {
     private var pushReady = false
     private var pushTries = 0
 
-    private fun api(): Api? {
-        val url = prefs.getString("url", null) ?: return null
-        return Api(url, prefs.getString("token", null) ?: return null)
+    /** Whoever has the chats: the PC once this phone has joined it, and the server on the web before that. */
+    private fun api(): Api? = api(wire.takeIf { it.joined })
+
+    /** The server on the web, wherever the chats are. */
+    private fun web(): Api? = api(null)
+
+    private fun api(over: Wire?): Api? {
+        // What goes over the line to the PC needs no address on the web, and most people have none.
+        val url = prefs.getString("url", null) ?: return over?.let { Api("", null, it) }
+        return Api(url, prefs.getString("token", null) ?: return null, over)
     }
+
+    /** Whether there is one on the web that helps when phone and PC are in different networks. */
+    val hasServer get() = prefs.contains("url")
+
+    private val isPaired get() = prefs.contains("token") || prefs.contains("secret")
+
+    private val device = "${Build.MANUFACTURER.replaceFirstChar(Char::uppercase)} ${Build.MODEL}"
 
     private fun talkFile(id: String) = File(talkDir, "$id.json")
 
@@ -98,7 +131,7 @@ class Repo(private val context: Context) {
         // Version 1.1 and older kept a single chat here. The server has those messages.
         File(context.filesDir, "chat.json").delete()
         val options = runCatching { Options.from(JSONObject(optionPrefs.getString("all", null) ?: "{}")) }.getOrDefault(Options())
-        if (!prefs.contains("token")) return AppState(options = options)
+        if (!isPaired) return AppState(options = options)
         val json = runCatching { JSONObject(index.readText()) }.getOrNull() ?: return AppState(paired = true, options = options)
         val chats = runCatching { json.optJSONArray("chats").map(Chat::from) }.getOrDefault(emptyList())
         // An older version may have saved messages without parts it did not know. The server has them in full.
@@ -123,12 +156,16 @@ class Repo(private val context: Context) {
         }.getOrDefault(Picks())
         return AppState(
             paired = true, chats = chats, talks = talks.toMap(), current = current, about = about, picks = picks, options = options,
-            events = if (current == null) emptyMap() else mapOf(current to storedEvents(current)),
+            events = if (current == null) emptyMap() else mapOf(current to storedEvents(current)), asides = storedAsides(),
         )
     }
 
     private fun storedEvents(chat: String): List<Event> =
         runCatching { JSONArray(File(eventDir, "$chat.json").readText()).map(Event::from) }.getOrDefault(emptyList())
+
+    private fun storedAsides(): Map<String, List<Aside>> = asideDir.listFiles { f -> f.extension == "json" }.orEmpty().mapNotNull { f ->
+        runCatching { f.nameWithoutExtension to JSONArray(f.readText()).map(Aside::from) }.getOrNull()
+    }.toMap()
 
     /** Puts what a chat last showed on the phone's storage, so it is there at once the next time. */
     private suspend fun keepEvents() = withContext(Dispatchers.IO) {
@@ -172,17 +209,42 @@ class Repo(private val context: Context) {
         next.renameTo(this)
     }
 
+    /** The server on the web that this phone was paired through last. */
+    val lastServer get() = prefs.getString("url", null) ?: optionPrefs.getString("server", null) ?: BuildConfig.SERVER_URL
+
+    /** With a code that says where the PC is. */
+    suspend fun pair(code: DirectCode) {
+        wire.joinDirect(device, code)
+        begin()
+    }
+
+    /** Through a server on the web. */
     suspend fun pair(url: String, code: String) {
         val base = url.trim().trimEnd('/')
         if (!base.startsWith("https://") && !BuildConfig.ALLOW_HTTP) throw IOException("Die Serveradresse muss mit https:// anfangen")
-        val device = "${Build.MANUFACTURER.replaceFirstChar(Char::uppercase)} ${Build.MODEL}"
-        val reply = Api(base, null).post("pair/finish", JSONObject().put("code", code).put("device", device), once = true)
+        // The server only gets to know the first half of a new code. The second one is between this phone and the PC.
+        val (known, own) = if (code.length > 8) code.take(6) to code.drop(6) else code to ""
+        val reply = Api(base, null).post("pair/finish", JSONObject().put("code", known).put("device", device), once = true)
+        prefs.edit(commit = true) {
+            clear()
+            putString("url", base)
+            putString("token", reply.getString("token"))
+            // A server that has no key of its own leaves that to the PC.
+            reply.optString("vapid").ifEmpty { null }?.let { putString("vapid", it) }
+        }
+        wire.cut()
+        if (own.isNotEmpty()) try {
+            if (!wire.join(device, own)) throw NotWanted("Dein PC antwortet nicht. Lass ihn an und hol dir von Claude einen neuen Code.")
+        } catch (e: IOException) {
+            prefs.edit(commit = true) { clear() }
+            throw e
+        }
+        begin()
+    }
+
+    /** The phone has just been paired. */
+    private suspend fun begin() {
         syncLock.withLock {
-            prefs.edit(commit = true) {
-                putString("url", base)
-                putString("token", reply.getString("token"))
-                putString("vapid", reply.getString("vapid"))
-            }
             pushReady = false
             _state.value = AppState(paired = true, options = _state.value.options)
             bell = null
@@ -275,7 +337,8 @@ class Repo(private val context: Context) {
     /** Keeps the chat on screen and the list up to date while the app is open. */
     suspend fun follow() = coroutineScope {
         launch { watchNetwork() }
-        launch { lines.collectLatest { listen() } }
+        launch { if (!wire.joined) moveIn() }
+        launch { lines.collectLatest { if (wire.joined) hold() else listen() } }
         launch {
             // The rest of the text comes with the next event. If that never happens, half a sentence must not stay forever.
             state.map { it.writing }.distinctUntilChanged().collectLatest {
@@ -304,8 +367,9 @@ class Repo(private val context: Context) {
                 val pause = when {
                     failed > 0 -> (500L shl failed.coerceAtMost(5)).coerceAtMost(10_000)
                     waits -> 900L
-                    pcGone -> 4_000L
-                    hears -> 10_000L
+                    pcGone -> if (wire.joined) 8_000L else 4_000L
+                    // Through the server every look costs something, and news come by themselves.
+                    hears -> if (wire.way == Wire.Way.Relay) 25_000L else 10_000L
                     now.chat(opened)?.presence == Presence.Busy -> 2_000L
                     else -> 3_000L
                 }
@@ -345,10 +409,56 @@ class Repo(private val context: Context) {
             last = now
             _state.update { if (now == null) it.copy(online = false, link = Link.Offline) else it.copy(online = true) }
             if (!moved) return@collect
+            wire.cut()
             Api.cut()
             if (now == null) return@collect
             lines.update { it + 1 }
             rings.update { it + 1 }
+        }
+    }
+
+    /** A phone that was paired before version 3 makes a key with its PC. The first time, all chats move there from the server. */
+    private suspend fun moveIn() {
+        while (!wire.joined && prefs.contains("token")) {
+            try {
+                if (wire.join(device) { _state.update { it.copy(notice = "Deine Chats ziehen gerade auf deinen PC um…") } }) {
+                    syncLock.withLock { tag = "" }
+                    _state.update { it.copy(notice = "Deine Chats liegen jetzt nur noch auf deinem PC und deinem Handy, verschlüsselt.") }
+                    lines.update { it + 1 }
+                    rings.update { it + 1 }
+                    return
+                }
+            } catch (e: NotWanted) {
+                return syncLock.withLock { forget("Dein PC kennt dieses Handy nicht mehr. Hol dir von Claude einen neuen Code.") }
+            } catch (_: IOException) {
+                _state.update { if (it.notice?.startsWith("Deine Chats ziehen") == true) it.copy(notice = null) else it }
+            }
+            // The PC is off, or has not got its update yet. Until then everything goes on as before.
+            delay(60_000)
+        }
+    }
+
+    /** Keeps the line to the PC open. */
+    private suspend fun hold() {
+        var pause = 0L
+        while (true) {
+            val since = SystemClock.elapsedRealtime()
+            try {
+                wire.session()
+                hears = true
+                _state.update { it.copy(joined = true) }
+                rings.update { it + 1 }
+                wire.over()
+            } catch (_: IOException) {
+                // The next look says what is wrong.
+            } finally {
+                if (hears) rings.update { it + 1 }
+                hears = false
+            }
+            _state.update { it.copy(joined = false) }
+            if (SystemClock.elapsedRealtime() - since > 20_000) pause = 0
+            delay(pause)
+            pause = (pause * 2).coerceIn(500, 15_000)
         }
     }
 
@@ -398,6 +508,10 @@ class Repo(private val context: Context) {
     private fun heard(data: String) {
         heardAt = SystemClock.elapsedRealtime()
         if (data == "echo") return
+        if (data == "vapid") {
+            pushReady = false
+            return registerPush()
+        }
         if (!data.startsWith("{")) return rings.update { it + 1 }
         val json = runCatching { JSONObject(data) }.getOrNull() ?: return
         json.optJSONObject("view")?.let { return browser.heard(it) }
@@ -423,9 +537,9 @@ class Repo(private val context: Context) {
     class Refused(message: String) : IOException(message)
 
     /** Gives the PC an order and waits for its answer. */
-    private suspend fun order(kind: String, args: JSONObject = JSONObject()): JSONObject {
+    private suspend fun order(kind: String, args: JSONObject = JSONObject(), patience: Long = 45_000): JSONObject {
         val heard = rings.value
-        return answerTo(give(kind, args), heard)
+        return answerTo(give(kind, args), heard, patience)
     }
 
     /** Returns the order's id. */
@@ -435,7 +549,7 @@ class Repo(private val context: Context) {
         try {
             api.post("sync", args.put("id", id).put("kind", kind))
         } catch (e: ApiException) {
-            throw Refused(e.message ?: "Das hat nicht geklappt.")
+            throw Refused(if (e.message == "order is unknown") "Das kann dein PC noch nicht. Der Dienst dort ist älter als diese App." else e.message ?: "Das hat nicht geklappt.")
         }
         return id
     }
@@ -463,7 +577,7 @@ class Repo(private val context: Context) {
         throw Refused("Dein PC antwortet nicht. Ist er an und mit dem Internet verbunden?")
     }
 
-    fun reason(e: IOException) = if (e is Refused) e.message!! else "Der Server ist gerade nicht erreichbar."
+    fun reason(e: IOException) = if (e is Refused || e is PcAway) e.message!! else "Der Server ist gerade nicht erreichbar."
 
     /** Runs an order and shows the user why it failed. */
     private suspend fun tried(kind: String, args: JSONObject): Boolean = try {
@@ -490,10 +604,16 @@ class Repo(private val context: Context) {
     /** The end of what a command in the background has written. */
     suspend fun output(chat: String, task: String): String = order("output", JSONObject().put("chat", chat).put("task", task)).optString("text")
 
-    /** What the PC says about itself, and how many milliseconds a round trip took: to the server, and all the way to the PC. */
+    /** Finds [words] in everything that was said, in all chats. */
+    suspend fun search(words: String): Found = Found.from(order("search", JSONObject().put("q", words)))
+
+    /** When the phone speaks up about what was started at the PC: "away", "always" or "never". */
+    suspend fun tellWhen(done: String) = tried("prefs", JSONObject().put("done", done))
+
+    /** What the PC says about itself, and how many milliseconds a round trip took: to where the chats are, and until the PC has answered. */
     suspend fun health(): Triple<Health, Long, Long> {
         // The first one may have to connect, which would not be a fair number.
-        api()?.get("sync?bell")
+        api()?.get(if (wire.joined) "status" else "sync?bell")
         val t0 = System.nanoTime()
         api()?.get("sync?order=${UUID.randomUUID()}")
         val t1 = System.nanoTime()
@@ -605,6 +725,51 @@ class Repo(private val context: Context) {
         _state.update { s -> s.copy(chats = s.chats.filterNot { it.id == chat }, current = s.current.takeIf { it != chat }) }
     }
 
+    // ---- Side chats
+
+    /** Asks something beside a chat. Claude answers with all that is in the chat, which itself does not notice. [again]: the question this one repeats. */
+    fun aside(chat: String, question: String, again: String? = null) {
+        val mine = Aside(UUID.randomUUID().toString(), question.trim().take(4000).ifEmpty { return }, System.currentTimeMillis())
+        val before = _state.getAndUpdate { it.withAsides(chat) { all -> all.filter { a -> a.id != again }.takeLast(29) + mine } }.asides[chat].orEmpty()
+        // Every question stands alone for the PC, so it gets what was said here before. The newest matters most.
+        var room = 12_000
+        val history = before.filter { it.answer != null }.takeLast(10).asReversed().takeWhile { a ->
+            room -= a.question.length + a.answer!!.length.coerceAtMost(4000)
+            room > 0
+        }.asReversed()
+        scope.launch {
+            val done = try {
+                val args = JSONObject().put("chat", chat).put("text", mine.question)
+                    .put("history", history.toJson { JSONObject().put("question", it.question).put("response", it.answer!!.take(4000)) })
+                order("btw", args, 170_000).optString("text").let { if (it.isBlank()) mine.copy(problem = "Claude hat nichts geantwortet.") else mine.copy(answer = it) }
+            } catch (e: IOException) {
+                mine.copy(problem = reason(e))
+            }
+            _state.update { it.withAsides(chat) { all -> all.map { a -> if (a.id == mine.id) done else a } } }
+            saveAsides(chat)
+        }
+        scope.launch { saveAsides(chat) }
+    }
+
+    fun dropAsides(chat: String) {
+        _state.update { it.copy(asides = it.asides - chat) }
+        scope.launch { saveAsides(chat) }
+    }
+
+    private suspend fun saveAsides(chat: String) = saveLock.withLock {
+        withContext(Dispatchers.IO) {
+            val all = _state.value.asides[chat].orEmpty()
+            val file = File(asideDir, "$chat.json")
+            if (all.isEmpty()) {
+                file.delete()
+                return@withContext
+            }
+            asideDir.mkdirs()
+            file.replaceWith(all.toJson(Aside::toJson).toString())
+            asideDir.listFiles().orEmpty().sortedByDescending { it.lastModified() }.drop(20).forEach { it.delete() }
+        }
+    }
+
     // ---- Texts
 
     /** One message per picked file. The text goes with the first. */
@@ -652,8 +817,8 @@ class Repo(private val context: Context) {
     /** Answers that are still on their way to the server, by prompt. */
     private val answered = ConcurrentHashMap<String, Boolean>()
 
-    /** Allows or denies a prompt, or answers a question with [picked]. Returns false when the server was not reached. */
-    suspend fun answer(chat: String, ask: String, allow: Boolean, picked: Map<String, String>? = null): Boolean {
+    /** Allows or denies a prompt, or answers a question with [picked]. [always]: Claude need not ask for the same again. Returns false when the server was not reached. */
+    suspend fun answer(chat: String, ask: String, allow: Boolean, picked: Map<String, String>? = null, always: Boolean = false): Boolean {
         fun mark(allowed: Boolean?) = _state.update { s ->
             s.withChat(chat) { c -> c.copy(asks = c.asks.map { if (it.id == ask) it.copy(allowed = allowed) else it }) }
         }
@@ -663,7 +828,7 @@ class Repo(private val context: Context) {
         try {
             val api = api() ?: return false
             val body = JSONObject().put("chat", chat).put("id", ask)
-            if (picked != null) body.put("answers", JSONObject(picked)) else body.put("allow", allow)
+            if (picked != null) body.put("answers", JSONObject(picked)) else body.put("allow", allow).put("always", always)
             mark(api.post("ask", body).getString("answer") != "deny")
         } catch (e: ApiException) {
             if (e.status != 409) return unanswered(::mark)
@@ -703,9 +868,16 @@ class Repo(private val context: Context) {
             if (e.status == 401) forget("Dieses Handy wurde entkoppelt. Hol dir von Claude einen neuen Code.")
             else _state.update { it.copy(link = Link.Offline) }
             false
+        } catch (_: PcAway) {
+            // The way to the PC works, but nobody is there.
+            pcGone = true
+            _state.update { s -> s.copy(link = if (s.online) Link.Online else Link.Offline, chats = s.chats.map { if (it.presence == Presence.Away) it else it.copy(presence = Presence.Away) }) }
+            false
         } catch (e: Exception) {
             _state.update { it.copy(link = Link.Offline) }
             false
+        } finally {
+            if (!visible) rest()
         }
     }
 
@@ -753,10 +925,13 @@ class Repo(private val context: Context) {
                 // Only what is on screen counts as looked at. The PC gets that chat ready.
                 if (visible && chat == _state.value.current) "" else "&away"
             val asked = SystemClock.elapsedRealtime()
-            val reply = api.get(if (visible && hears && asked - heardAt > 8_000) "$path&echo" else path)
+            // The PC may have sent the answer already. Now and then it has to hear that somebody is still looking.
+            val reply = wire.foreseen(path)?.takeIf { asked - lookedAt < 25_000 }?.let { JSONObject(String(it)) }
+                // A line straight to the PC, or through the server, notices by itself when it is dead.
+                ?: api.get(if (!wire.joined && visible && hears && asked - heardAt > 8_000) "$path&echo" else path).also { lookedAt = asked }
             if (reply.optBoolean("echo")) scope.launch { prove(asked) }
             // The PC reports every few seconds while the app is open. It gets a moment to notice that it is.
-            pcGone = visible && asked - visibleSince > 25_000 && reply.optLong("pc") > 35_000
+            pcGone = !wire.joined && visible && asked - visibleSince > 25_000 && reply.optLong("pc") > 35_000
             val fresh = reply.getJSONArray("messages").map(Message::from)
             val events = reply.optJSONArray("events").map(Event::from).filter { it.n > seen }
             val panel = reply.optJSONObject("panel")?.let { runCatching { Panel.from(it) }.getOrNull() }
@@ -765,11 +940,15 @@ class Repo(private val context: Context) {
             tag = reply.optString("tag")
             val here = listed.mapTo(HashSet()) { it.id }
             val chats = (listed + opening.values.filter { it.id !in here }).sortedByDescending { it.recent }
+            var again = false
             _state.update { s ->
                 val ids = chats.mapTo(HashSet()) { it.id }
+                // The PC knows less than this phone, for example after its database came back from a copy. From then on it counts anew.
+                val restarted = chats.filter { c -> c.last != null && c.last.id < s.talk(c.id).lastId }.mapTo(HashSet()) { it.id }
+                again = chat in restarted
                 val merged = chats.map { c ->
                     // A mark set here may still be on its way to the server.
-                    val mine = s.chat(c.id) ?: return@map c
+                    val mine = s.chat(c.id)?.takeIf { c.id !in restarted } ?: return@map c
                     c.copy(phoneRead = maxOf(c.phoneRead, mine.phoneRead), urgent = maxOf(c.urgent, mine.urgent),
                         presence = if (opening.containsKey(c.id)) Presence.Busy else if (pcGone) Presence.Away else c.presence,
                         info = (c.info ?: mine.info)?.let { setting[c.id]?.invoke(it) ?: it },
@@ -781,7 +960,8 @@ class Repo(private val context: Context) {
                 }
                 next.copy(
                     chats = merged,
-                    talks = next.talks.filter { (id, talk) -> id in ids || talk.outbox.isNotEmpty() },
+                    talks = next.talks.filter { (id, talk) -> id in ids || talk.outbox.isNotEmpty() }
+                        .mapValues { (id, talk) -> if (id in restarted) Talk(emptyList(), talk.outbox) else talk },
                     current = s.current?.takeIf { it in ids },
                     link = Link.Online,
                     online = true,
@@ -799,8 +979,11 @@ class Repo(private val context: Context) {
                 )
             }
             Notifications.keepAsks(context, chats.flatMap { it.asks }.filter { it.allowed == null }.mapTo(HashSet()) { it.id })
-        } while (fresh.size >= 200)
+        } while (fresh.size >= 200 || again || wire.foresaw)
     }
+
+    /** When this phone last asked for news itself. */
+    private var lookedAt = 0L
 
     /** The server's last chat list, and its mark for it. Only touched under [syncLock]. */
     private var listed = emptyList<Chat>()
@@ -837,7 +1020,7 @@ class Repo(private val context: Context) {
             api()?.post("chat", JSONObject().put("chat", chat).put("hidden", hidden))
             sync()
         } catch (_: IOException) {
-            _state.update { it.copy(notice = "Der Server ist nicht erreichbar, es hat sich nichts geändert.") }
+            _state.update { it.copy(notice = "Dein PC ist nicht erreichbar, es hat sich nichts geändert.") }
         }
     }
 
@@ -848,7 +1031,7 @@ class Repo(private val context: Context) {
                 api?.post("pair/remove")
                 syncLock.withLock { forget(null) }
             } catch (e: IOException) {
-                _state.update { it.copy(notice = "Der Server ist nicht erreichbar, das Handy ist noch gekoppelt.") }
+                _state.update { it.copy(notice = "Dein PC ist nicht erreichbar, das Handy ist noch gekoppelt.") }
             }
         }
     }
@@ -860,7 +1043,8 @@ class Repo(private val context: Context) {
     suspend fun checkUpdate(now: Boolean = false): Boolean {
         if (!now && System.currentTimeMillis() - updateCheckedAt < 3_600_000) return true
         return try {
-            val newest = (api() ?: return false).version()
+            val (newest, from) = newestVersion()
+            updateFrom = from
             updateCheckedAt = System.currentTimeMillis()
             _state.update { it.copy(update = newest.getString("name").takeIf { newest.getInt("code") > BuildConfig.VERSION_CODE }) }
             true
@@ -872,6 +1056,22 @@ class Repo(private val context: Context) {
         }
     }
 
+    @Volatile
+    private var updateFrom: Api? = null
+
+    /** The user's own server if it offers the app, and otherwise the project's page. */
+    private suspend fun newestVersion(): Pair<JSONObject, Api> {
+        web()?.let { own ->
+            try {
+                return own.version() to own
+            } catch (e: ApiException) {
+                if (e.status != 404) throw e
+            }
+        }
+        val project = Api("${BuildConfig.PROJECT}/releases/latest/download", null)
+        return project.version() to project
+    }
+
     /** Throws away pictures, files and old chat views. They come back from the server when they are needed. */
     suspend fun clearCache() = withContext(Dispatchers.IO) {
         files.clear()
@@ -881,12 +1081,31 @@ class Repo(private val context: Context) {
 
     suspend fun cacheSize(): Long = withContext(Dispatchers.IO) { files.size() + eventDir.walkTopDown().filter { it.isFile }.sumOf { it.length() } }
 
-    /** The page that offers the app. */
-    val downloadPage get() = prefs.getString("url", null) ?: BuildConfig.SERVER_URL
+    /** Loads the newest version and hands it to Android, which asks the user before it installs anything. */
+    val updater = Updater(context, this) { updateFrom ?: newestVersion().second }
+
+    // ---- From other apps
+
+    /** Another app has shared something. The user first says which chat it is for. */
+    fun receive(shared: Shared) = _state.update { it.copy(shared = shared) }
+
+    /** [chat] null is a new one. */
+    fun takeShared(chat: String?) {
+        val shared = _state.value.shared ?: return
+        open(chat)
+        _state.update { it.copy(shared = null, draft = shared) }
+    }
+
+    fun dropShared() = _state.update { it.copy(shared = null) }
+
+    /** The text field has it now. */
+    fun draftTaken() = _state.update { it.copy(draft = null) }
 
     fun dismissNotice() = _state.update { it.copy(notice = null) }
 
     private suspend fun forget(notice: String?) {
+        wire.cut()
+        optionPrefs.edit { putString("server", lastServer) }
         prefs.edit(commit = true) { clear() }
         downloads.cancelAll()
         runCatching { UnifiedPush.unregister(context) }
@@ -900,6 +1119,7 @@ class Repo(private val context: Context) {
                 index.delete()
                 talkDir.deleteRecursively()
                 eventDir.deleteRecursively()
+                asideDir.deleteRecursively()
                 files.clear()
             }
             saved = AppState()

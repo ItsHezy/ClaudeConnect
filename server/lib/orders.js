@@ -11,7 +11,8 @@ import { redis } from './redis.js';
 //   cc:t:<id>   the PC has the order
 const INDEX = 'cc:index';
 const ID = /^[\w-]{16,64}$/;
-const KINDS = ['new', 'set', 'stop', 'rename', 'archive', 'about', 'folders', 'mkdir', 'files', 'file', 'part', 'usage', 'context', 'agent', 'output', 'health'];
+const KINDS = ['new', 'set', 'stop', 'rename', 'archive', 'about', 'folders', 'mkdir', 'files', 'file', 'part', 'usage', 'context', 'agent', 'output', 'health', 'search', 'prefs', 'btw'];
+const LONGEST = { btw: 30_000 }; // A side question brings along what was said before it.
 const WAITS_MS = 120_000; // An order the PC did not get by then must not run later out of the blue.
 const ANSWER_SECONDS = 300;
 
@@ -26,7 +27,7 @@ export async function giveOrder({ id, kind, ...args }) {
   if (kind === 'drop') return void (await redis('HDEL', INDEX, `~|do:${id}`));
   if (!KINDS.includes(kind)) throw new HttpError(400, 'order is unknown');
   const order = JSON.stringify({ ...args, id, kind, at: Date.now() });
-  if (order.length > 4000) throw new HttpError(413, 'order is too long');
+  if (order.length > (LONGEST[kind] ?? 4000)) throw new HttpError(413, 'order is too long');
   const fields = [`~|do:${id}`, order];
   if (kind === 'new') {
     if (!/^pocket_[\w-]{36}$/.test(args.chat ?? '')) throw new HttpError(400, 'chat is invalid');

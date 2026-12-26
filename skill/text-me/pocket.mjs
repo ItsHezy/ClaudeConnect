@@ -1,5 +1,5 @@
 // What the phone can change on this PC: open new chats, pick folders, set model, effort and permission mode, see usage and context.
-// Orders come through the server (server/lib/orders.js) and are only accepted there from the paired phone. Costs no tokens.
+// Orders come through the server (server/lib/orders.js) and are only accepted there from the paired phone. Only a side question costs tokens.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -9,7 +9,7 @@ import { createInterface } from 'node:readline';
 import { clean, clip } from './live.mjs';
 import { agentSteps, taskOutput } from './panel.mjs';
 import { filesOf, givePart, newestIn, offer } from './pcfiles.mjs';
-import { chatWith, desktopChats, ownChat, Problem, saveOwnChat, setChat } from './lib.mjs';
+import { chatWith, desktopChats, ownChat, Problem, saveOwnChat, savePrefs, setChat, wanted } from './lib.mjs';
 
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const MODES = ['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions'];
@@ -32,8 +32,8 @@ export const cleanEnv = () => Object.fromEntries(Object.entries(process.env)
 
 // ---- Asking Claude Code without a prompt
 
-/** Starts Claude Code, asks what `questions` wants and ends it. Nothing is sent to a model and nothing is saved. */
-async function ask(program, args, cwd, questions) {
+/** Starts Claude Code, asks what `questions` wants and ends it. Nothing is saved, and only a side question is sent to a model. */
+async function ask(program, args, cwd, questions, patience = 40_000) {
   // These questions are the user's own, so they may reach Anthropic even if background traffic is switched off. The rest stays off.
   const env = {
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1', DISABLE_FEEDBACK_COMMAND: '1',
@@ -46,7 +46,7 @@ async function ask(program, args, cwd, questions) {
   const over = new Promise((_, no) => {
     child.on('error', () => no(new Problem('Claude Code lässt sich auf dem PC nicht starten.')));
     child.on('close', () => no(new Problem('Claude Code hat auf dem PC nicht geantwortet.')));
-    setTimeout(() => no(new Problem('Claude Code hat auf dem PC zu lange gebraucht.')), 40_000).unref();
+    setTimeout(() => no(new Problem('Claude Code hat auf dem PC zu lange gebraucht.')), patience).unref();
   });
   over.catch(() => {});
   child.stdin.on('error', () => {});
@@ -60,8 +60,8 @@ async function ask(program, args, cwd, questions) {
     const id = randomUUID();
     const answer = new Promise((ok) => waiting.set(id, ok));
     child.stdin.write(`${JSON.stringify({ type: 'control_request', request_id: id, request: { subtype, ...more } })}\n`);
-    const { subtype: how, response } = await Promise.race([answer, over]);
-    if (how !== 'success') throw new Problem('Das kann diese Version von Claude Code nicht.');
+    const { subtype: how, response, error } = await Promise.race([answer, over]);
+    if (how !== 'success') throw new Problem(subtype === ASIDE ? refused(error) : 'Das kann diese Version von Claude Code nicht.');
     return response ?? {};
   };
   try {
@@ -70,6 +70,38 @@ async function ask(program, args, cwd, questions) {
     child.stdin.end();
     setTimeout(() => child.kill(), 3000).unref();
   }
+}
+
+// ---- Side questions
+
+const ASIDE = 'side_question';
+const PATIENCE = 150_000; // A long chat and much thinking take a while.
+const refused = (error) => (/unsupported|unknown|subtype/i.test(error ?? '') ? 'Das kann diese Version von Claude Code nicht.' : `Das hat nicht geklappt: ${clip(clean(String(error ?? '')), 300)}`);
+
+/** What the phone sends along: the question, and what was asked and answered in the side chat before. */
+function asideFrom({ text, history }) {
+  const question = clip(clean(String(text ?? '')), 4000).trim();
+  if (!question) throw new Problem('Da steht noch keine Frage.');
+  const before = (Array.isArray(history) ? history : []).filter((h) => typeof h?.question === 'string' && typeof h?.response === 'string');
+  return { question, history: before.slice(-10).map((h) => ({ question: h.question.slice(0, 4000), response: h.response.slice(0, 4000) })) };
+}
+
+/**
+ * Claude Code's own /btw: answered with everything that is in the chat, but without tools. It neither disturbs nor changes the chat. One that is
+ * open here answers itself, which is quicker and cheaper. Otherwise a second process reads the transcript and leaves it as it is.
+ */
+async function aside(order, keeper) {
+  const s = chatWith(order.chat);
+  const found = s && keeper.transcript(order.chat);
+  if (!found) throw new Problem('In diesem Chat steht noch nichts, wonach du fragen kannst.');
+  const what = asideFrom(order);
+  const { response } = (await keeper.aside(order.chat, { subtype: ASIDE, ...what }, PATIENCE)) ?? (await ask(
+    keeper.program(), ['--resume', s.cliSessionId, ...(s.model ? ['--model', s.model] : []), ...(s.effort ? ['--effort', s.effort] : [])], found.cwd,
+    (request) => request(ASIDE, what), PATIENCE,
+  ));
+  const text = clip(clean(String(response ?? '')), 30_000).trim();
+  if (!text) throw new Problem('Claude hat darauf nichts geantwortet. Versuch es nochmal.');
+  return { text };
 }
 
 const kept = new Map();
@@ -228,7 +260,7 @@ const titleFrom = (text) => clip(clean(String(text ?? '')), 400).replace(/\s+/g,
 
 /**
  * Does one order and returns the answer for the phone. `keeper` is what only the keeper can do with chats:
- * {program, controls(chat), apply(chat, set), stop(chat, task), transcript(chat), health()}.
+ * {program, controls(chat), apply(chat, set), stop(chat, task), aside(chat, request, patience), transcript(chat), search(words), health()}.
  */
 export async function carryOut(order, keeper) {
   const { chat } = order;
@@ -273,7 +305,11 @@ export async function carryOut(order, keeper) {
     case 'rename': case 'archive': {
       const own = ownChat(chat);
       if (!own) throw new Problem('Das geht nur bei Chats, die du am Handy geöffnet hast.');
-      saveOwnChat({ ...own, ...(order.kind === 'rename' ? { title: titleFrom(order.title), unnamed: undefined } : { isArchived: true }) });
+      if (order.kind === 'archive') saveOwnChat({ ...own, isArchived: true });
+      else {
+        saveOwnChat({ ...own, unnamed: undefined });
+        setChat(chat, { title: titleFrom(order.title) });
+      }
       return {};
     }
     case 'context': {
@@ -283,6 +319,7 @@ export async function carryOut(order, keeper) {
       return keep(`context ${chat} ${statSync(found.path).size}`, 10 * 60_000, () =>
         ask(keeper.program(), ['--resume', s.cliSessionId, ...(s.model ? ['--model', s.model] : [])], found.cwd, async (request) => parts(await request('get_context_usage', { detail: 'summary' }))));
     }
+    case 'btw': return aside(order, keeper);
     case 'agent': {
       const found = keeper.transcript(chat);
       const steps = found && agentSteps(found.path, order.agent);
@@ -295,7 +332,13 @@ export async function carryOut(order, keeper) {
       if (!output) throw new Problem('Zu dieser Aufgabe gibt es keine Ausgabe.');
       return output;
     }
-    case 'health': return { pc: hostname(), claude: keeper.program().match(/\d+\.\d+\.\d+/)?.[0] ?? '', at: Date.now(), ...keeper.health() };
+    case 'search': return keeper.search(order.q);
+    case 'prefs': {
+      if (!['away', 'always', 'never'].includes(order.done)) throw new Problem('Diese Einstellung kenne ich nicht.');
+      savePrefs({ done: order.done });
+      return {};
+    }
+    case 'health': return { pc: hostname(), claude: keeper.program().match(/\d+\.\d+\.\d+/)?.[0] ?? '', at: Date.now(), done: wanted(), ...keeper.health() };
     default: throw new Problem('Das kenne ich nicht. Vielleicht ist der Skill auf dem PC älter als die App.');
   }
 }

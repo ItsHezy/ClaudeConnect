@@ -19,9 +19,12 @@ android {
         applicationId = "me.hezy.connect"
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "2.5.0"
-        buildConfigField("String", "SERVER_URL", "\"https://claude-connect-pi.vercel.app\"")
+        versionCode = 24
+        versionName = "3.3.0"
+        // Most people have no server on the web. Whoever has one types its address once.
+        buildConfigField("String", "SERVER_URL", "\"\"")
+        buildConfigField("String", "PROJECT", "\"https://github.com/ItsHezy/ClaudeConnect\"")
+        buildConfigField("int", "PC_PORT", "47800")
         buildConfigField("boolean", "ALLOW_HTTP", "false")
     }
 
@@ -47,6 +50,7 @@ android {
             applicationIdSuffix = ".debug"
             // The emulator reaches the PC's dev server on this address.
             buildConfigField("String", "SERVER_URL", "\"http://10.0.2.2:8787\"")
+            buildConfigField("int", "PC_PORT", "47810")
             buildConfigField("boolean", "ALLOW_HTTP", "true")
         }
         // The shrunk release code against the local dev server, to test what R8 did.
@@ -55,6 +59,7 @@ android {
             matchingFallbacks += "release"
             applicationIdSuffix = ".qa"
             buildConfigField("String", "SERVER_URL", "\"http://10.0.2.2:8787\"")
+            buildConfigField("int", "PC_PORT", "47810")
             buildConfigField("boolean", "ALLOW_HTTP", "true")
         }
     }

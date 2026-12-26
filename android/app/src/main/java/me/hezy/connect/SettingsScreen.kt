@@ -56,11 +56,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.abs
 import kotlinx.coroutines.launch
 
@@ -99,6 +101,13 @@ private fun Page(repo: Repo, state: AppState, notificationsAllowed: Boolean, onU
         Group("Benachrichtigungen") {
             if (!notificationsAllowed) Entry(R.drawable.ic_bell_off, "In Android ausgeschaltet", note = "Tippe, um sie einzuschalten", tint = Pocket.Red, color = Pocket.Red) { context.openNotificationSettings() }
             Toggle(R.drawable.ic_bell, "Antworten", options.answers, "Wenn Claude fertig ist oder dir schreibt", notificationsAllowed) { on -> repo.setOptions { it.copy(answers = on) } }
+            Caption(R.drawable.ic_computer, "Was du am PC startest", "Meldung, wenn Claude dort fertig ist oder etwas wissen will")
+            Choice(listOf("away" to "Wenn ich weg bin", "always" to "Immer", "never" to "Nie"), options.pcDone) { done ->
+                val before = options.pcDone
+                repo.setOptions { it.copy(pcDone = done) }
+                repo.scope.launch { if (!repo.tellWhen(done)) repo.setOptions { it.copy(pcDone = before) } }
+            }
+            Spacer(Modifier.height(6.dp))
             Toggle(R.drawable.ic_hand, "Claude wartet auf dich", options.asks, "Bei Berechtigungen, Plänen und Fragen", notificationsAllowed) { on -> repo.setOptions { it.copy(asks = on) } }
             Toggle(R.drawable.ic_eye, "Inhalt zeigen", options.preview, "Sonst steht da nur, in welchem Chat etwas ist", notificationsAllowed) { on -> repo.setOptions { it.copy(preview = on) } }
             Toggle(R.drawable.ic_clock, "Ruhezeit", options.quiet, "Dann kommt alles ohne Ton und Vibration", notificationsAllowed) { on -> repo.setOptions { it.copy(quiet = on) } }
@@ -117,7 +126,7 @@ private fun Page(repo: Repo, state: AppState, notificationsAllowed: Boolean, onU
         val next = state.next
         Group("Neue Chats") {
             val model = state.about?.models?.find { it.id == next.model }?.name ?: modelName(next.model)
-            Entry(R.drawable.ic_star, "Modell", note = listOf(model, effortName(next.effort)).filter { it.isNotEmpty() }.joinToString(" · "), end = { Go() }) { pick = Pick.Model }
+            Entry(effortIcon(next.effort) ?: R.drawable.ic_star, "Modell", note = listOf(model, effortName(next.effort)).filter { it.isNotEmpty() }.joinToString(" · "), end = { Go() }) { pick = Pick.Model }
             Entry(modeOf(next.mode).icon, "Berechtigungen", note = modeOf(next.mode).name, end = { Go() }) { pick = Pick.Mode }
             Entry(R.drawable.ic_folder, "Ordner", note = next.folder?.path ?: "Noch keiner gewählt", end = { Go() }) { pick = Pick.Folder }
         }
@@ -248,16 +257,38 @@ private fun Connection(repo: Repo, state: AppState) {
         is Loaded.Failed -> Hint(now.why)
         is Loaded.Got -> {
             val (pc, server, far) = now.value
-            Detail("Zum Server", "$server ms")
-            Detail("Bis zum PC und zurück", "$far ms")
-            Detail("Sofort-Verbindung", if (pc.bell) "An" else "Aus, fragt alle paar Sekunden nach", if (pc.bell) Pocket.Text else Pocket.Amber)
+            if (repo.wire.joined) {
+                Detail("Weg", if (repo.wire.way == Wire.Way.Direct) "Direkt zum PC" else "Über den Server")
+                Detail("Verschlüsselung", "Ende zu Ende")
+                Detail("Bis zum PC und zurück", "$server ms")
+            } else {
+                Detail("Zum Server", "$server ms")
+                Detail("Bis zum PC und zurück", "$far ms")
+                Detail("Sofort-Verbindung", if (pc.bell) "An" else "Aus, fragt alle paar Sekunden nach", if (pc.bell) Pocket.Text else Pocket.Amber)
+            }
             Detail("Aussetzer am PC, letzte 24 h", if (pc.lost.isEmpty()) "Keine" else "${pc.lost.size}, zuletzt ${timeLabel(pc.lost.last())}")
             if (pc.claude.isNotEmpty()) Detail("Claude Code", pc.claude)
             Detail("Chats im Hintergrund offen", "${pc.open}")
+            pc.cpu?.let { Detail("Prozessor durch Claude Connect", "%.2f %%".format(java.util.Locale.GERMANY, it)) }
             if (pc.memory > 0) Detail("Arbeitsspeicher frei", "${fileSize(pc.free)} von ${fileSize(pc.memory)}")
         }
     }
     Entry(R.drawable.ic_refresh, "Nochmal prüfen", enabled = now !is Loaded.Wait) { tries++ }
+    val pc = (now as? Loaded.Got)?.value?.first
+    if (repo.wire.joined && pc != null) {
+        var more by rememberSaveable { mutableStateOf(false) }
+        Entry(R.drawable.ic_lock, "Sicherheitsnummer und Zugang", end = { Go() }) { more = !more }
+        if (more) {
+            Text(repo.wire.number, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), fontFamily = FontFamily.Monospace, fontSize = 15.sp, lineHeight = 24.sp)
+            Hint("Frag Claude am PC nach der Sicherheitsnummer. Ist es dieselbe, liest auf dem Weg niemand mit.")
+            Hint(
+                if (!repo.hasServer) "Dein Handy redet direkt mit dem PC, ohne Server dazwischen. Dafür müssen beide im selben Netz sein. Für unterwegs installierst du auf beiden die kostenlose App Tailscale."
+                else if (pc.reachable) "Dein PC ist auch von unterwegs direkt erreichbar. Der Server im Netz hilft nur noch, wenn das einmal nicht geht."
+                else "Zu Hause im WLAN geht alles direkt zum PC. Unterwegs reicht der Server im Netz verschlüsselte Pakete weiter, die er nicht lesen kann. Am Router musst du nichts einstellen.",
+            )
+        }
+    }
+    LaunchedEffect(pc?.done) { if (!pc?.done.isNullOrEmpty()) repo.setOptions { it.copy(pcDone = pc!!.done) } }
 }
 
 @Composable
@@ -266,10 +297,11 @@ private fun Version(repo: Repo, state: AppState) {
     val scope = rememberCoroutineScope()
     var said by remember { mutableStateOf("Tippe, um nach Updates zu suchen") }
     val update = state.update
-    Entry(R.drawable.ic_refresh, "Version ${BuildConfig.VERSION_NAME}", note = if (update != null) "Version $update ist da. Tippe, um sie zu laden" else said) {
-        if (update != null) return@Entry context.openPage(repo.downloadPage)
+    val progress by repo.updater.progress.collectAsStateWithLifecycle()
+    Entry(R.drawable.ic_refresh, "Version ${BuildConfig.VERSION_NAME}", note = if (progress != null) "Wird geladen… ${(progress!! * 100).toInt()} %" else if (update != null) "Version $update ist da. Tippe, um sie zu installieren" else said) {
+        if (update != null) return@Entry repo.updater.start(context)
         said = "Suche…"
-        scope.launch { said = if (!repo.checkUpdate(now = true)) "Der Server ist gerade nicht erreichbar" else "Das ist die neueste" }
+        scope.launch { said = if (!repo.checkUpdate(now = true)) "Das ließ sich gerade nicht prüfen" else "Das ist die neueste" }
     }
 }
 

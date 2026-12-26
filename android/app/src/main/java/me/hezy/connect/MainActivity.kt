@@ -30,6 +30,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -81,9 +82,11 @@ class MainActivity : ComponentActivity() {
         openChat(intent)
     }
 
-    /** A tapped notification says which chat it belongs to. */
+    /** A tapped notification says which chat it belongs to. Other apps can share something with Claude. */
     private fun openChat(intent: Intent) {
-        if (repo.state.value.paired) intent.getStringExtra(Notifications.EXTRA_CHAT)?.let(repo::open)
+        if (!repo.state.value.paired) return
+        intent.getStringExtra(Notifications.EXTRA_CHAT)?.let(repo::open)
+        sharedFrom(intent)?.let(repo::receive)
     }
 
     @Composable
@@ -111,9 +114,11 @@ class MainActivity : ComponentActivity() {
                     repo.files.prune()
                 }
                 launch {
-                    // After the first look, so the PC already knows that the app is open.
-                    delay(1_500)
-                    repo.loadAbout()
+                    // After the first look, so the PC already knows that the app is open. Again whenever the PC has been away.
+                    repo.state.map { it.reachable }.distinctUntilChanged().collectLatest {
+                        delay(1_500)
+                        repo.loadAbout()
+                    }
                 }
                 launch {
                     repo.state.collect {

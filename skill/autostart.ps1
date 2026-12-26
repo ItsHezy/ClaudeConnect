@@ -20,6 +20,6 @@ $s = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
 $s.TargetPath = Join-Path $env:SystemRoot 'System32\conhost.exe' # Runs it without a window.
 $s.Arguments = "--headless `"$node`" `"$keeper`""
 $s.WorkingDirectory = $HOME
-$s.Description = 'Claude Connect: macht diesen PC vom Handy aus erreichbar'
+$s.Description = 'Claude Connect: lets your phone reach this PC'
 $s.Save()
 "Autostart is on: $link"

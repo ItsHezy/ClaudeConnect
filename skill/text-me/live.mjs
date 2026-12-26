@@ -2,7 +2,7 @@
 // Reading a file costs no tokens, and Claude does not notice it.
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { extname } from 'node:path';
-import { readState, writeState } from './lib.mjs';
+import { isBusy, isHosted, readState, writeState } from './lib.mjs';
 import { filesIn } from './pcfiles.mjs';
 
 const BACKLOG = 250; // Events shown when a chat is opened on the phone.
@@ -132,6 +132,8 @@ export function toolName(name) {
 
 // ---- Transcript rows
 
+/** The desktop app writes this for every open call when somebody looks at the chat there. The one who works on it here does not notice. */
+const GIVEN_UP = /^\[Tool call interrupted: [\s\S]*\]$/;
 const shortId = (id) => String(id ?? '').slice(-14);
 const textOf = (content) =>
   typeof content === 'string'
@@ -150,7 +152,7 @@ function typed(text) {
   return /^(<|\[(Image|SYSTEM NOTIFICATION|Request interrupted))/.test(bare) ? '' : bare;
 }
 
-/** One transcript row as events. `hidden` collects tools that are not worth showing, `state.plan` is the list of steps so far. */
+/** One transcript row as events. `hidden` collects tools that are not worth showing, `state.plan` is the list of steps so far, `state.works` whether Claude is still at it here. */
 export function eventsOf(row, hidden, state = {}, side = false) {
   if (Boolean(row.isSidechain) !== side) return [];
   const at = Date.parse(row.timestamp) || 0;
@@ -169,8 +171,9 @@ export function eventsOf(row, hidden, state = {}, side = false) {
   if (row.type === 'user') {
     const results = Array.isArray(content) ? content.filter((b) => b.type === 'tool_result') : [];
     if (results.length) {
-      return results.filter((b) => !hidden.includes(shortId(b.tool_use_id))).map((b) => ({
-        at, k: 'result', id: shortId(b.tool_use_id), ok: !b.is_error, t: clip(clean(textOf(b.content)), 1800).replace(/^The user doesn't want to proceed with this tool use\.[\s\S]*$/, 'Abgebrochen'),
+      return results.filter((b) => !hidden.includes(shortId(b.tool_use_id)) && !(state.works && GIVEN_UP.test(textOf(b.content)))).map((b) => ({
+        at, k: 'result', id: shortId(b.tool_use_id), ok: !b.is_error,
+        t: clip(clean(textOf(b.content)), 1800).replace(/^The user doesn't want to proceed with this tool use\.[\s\S]*$/, 'Abgebrochen').replace(GIVEN_UP, 'Abgebrochen'),
       }));
     }
     if (row.uuid?.startsWith(PHONE_ROW)) return [];
@@ -234,6 +237,13 @@ export function readRows(path, from, look = FIRST_LOOK) {
   }
 }
 
+const stopIn = (rows) => {
+  const stop = rows.findLast((r) => r.type === 'user' && !r.isSidechain && /^\[Request interrupted/.test(textOf(r.message?.content)));
+  return stop ? Date.parse(stop.timestamp) || 0 : 0;
+};
+/** When the user last stopped Claude, as far as the end of the transcript tells. */
+export const lastStop = (path) => stopIn(readRows(path, null, 20_000).rows);
+
 /** Notices when the user stops Claude on the PC. Not every version of Claude Code has a hook for that. */
 export function watchStops(path) {
   let next = null;
@@ -245,8 +255,7 @@ export function watchStops(path) {
       return 0;
     }
     next = read.next;
-    const stop = read.rows.findLast((r) => r.type === 'user' && !r.isSidechain && /^\[Request interrupted/.test(textOf(r.message?.content)));
-    return stop ? Date.parse(stop.timestamp) || 0 : 0;
+    return stopIn(read.rows);
   };
 }
 
@@ -263,7 +272,7 @@ export function collect(chat, path, live) {
     return 0;
   }
   const waiting = (m.out ?? []).filter((e) => e.n > live.total);
-  const hidden = m.hidden ?? [];
+  const hidden = [...(m.hidden ?? [])];
   // The server has nothing of this chat (any more), so it gets the last part again.
   const again = live.total === live.base && !waiting.length;
   let read;
@@ -272,7 +281,7 @@ export function collect(chat, path, live) {
   } catch {
     return waiting.length; // Not written yet, or gone.
   }
-  const state = { plan: read.first ? null : m.plan };
+  const state = { plan: read.first ? null : m.plan, works: isHosted(chat) && isBusy(chat) };
   let fresh = read.rows.flatMap((row) => eventsOf(row, hidden, state));
   // Only the last look at a list in each turn counts.
   fresh = fresh.filter((e, i) => e.k !== 'plan' || fresh.slice(i + 1).find((f) => ['plan', 'user'].includes(f.k))?.k !== 'plan');

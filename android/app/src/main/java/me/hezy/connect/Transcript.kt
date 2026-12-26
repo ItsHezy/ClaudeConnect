@@ -244,7 +244,7 @@ fun NoteLine(text: String) =
 
 /** Copies on a long press. Returns what to do with it. */
 @Composable
-private fun rememberCopy(text: String): () -> Unit {
+fun rememberCopy(text: String): () -> Unit {
     val clipboard = LocalClipboardManager.current
     val haptics = LocalHapticFeedback.current
     return remember(text) {
@@ -308,19 +308,23 @@ private fun FromMe(m: Message, chat: Chat, link: Link, latest: Boolean, onTakeOv
             if (long) Text(if (open) "Weniger" else "Alles zeigen", Modifier.padding(top = 6.dp), color = Pocket.Dim, fontSize = 13.sp)
         }
         val state = when {
-            m.id == 0 -> if (link == Link.Offline) "Geht raus, sobald die Verbindung wieder da ist" else "Wird gesendet…"
+            m.id == 0 -> when {
+                link == Link.Offline -> "Geht raus, sobald die Verbindung wieder da ist"
+                chat.presence == Presence.Away -> "Geht raus, sobald dein PC wieder da ist"
+                else -> "Wird gesendet…"
+            }
             !latest || link != Link.Online -> null
-            chat.info?.hold == "busy" && chat.urgent < m.id -> "Claude arbeitet gerade am PC, deine Nachricht kommt danach dran."
+            chat.info?.hold == "busy" && chat.urgent < m.id -> "Claude arbeitet gerade an etwas vom PC, deine Nachricht kommt danach dran."
             chat.info?.hold == "tasks" && chat.urgent < m.id -> "Am PC laufen noch Aufgaben im Hintergrund, deine Nachricht wartet darauf."
-            chat.info?.pc == true -> "Der Chat zieht vom PC hierher um…"
+            chat.info?.pc == true -> "Claude liest es gleich"
             chat.presence == Presence.Busy -> "Claude liest es gleich"
-            chat.presence == Presence.Ready -> "Der Chat geht am PC auf…"
+            chat.presence == Presence.Ready -> "Claude wird am PC geweckt…"
             chat.presence == Presence.Away -> "Kommt an, sobald dein PC an ist"
             else -> null
         }
         if (state != null) Text(state, Modifier.padding(top = 4.dp, end = 4.dp, start = 60.dp), color = Pocket.Dim, fontSize = 12.sp, lineHeight = 16.sp, textAlign = TextAlign.End)
         if (latest && link == Link.Online && chat.info?.hold.orEmpty().isNotEmpty() && chat.urgent < m.id) {
-            Pill(null, if (chat.info?.hold == "tasks") "Aufgaben beenden und übernehmen" else "Am PC abbrechen und übernehmen", Modifier.padding(top = 4.dp), Pocket.Text, Pocket.Button, onTakeOver)
+            Pill(null, if (chat.info?.hold == "tasks") "Aufgaben beenden und sofort senden" else "Abbrechen und sofort senden", Modifier.padding(top = 4.dp), Pocket.Text, Pocket.Button, onClick = onTakeOver)
         }
     }
 }

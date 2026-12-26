@@ -1,36 +1,43 @@
 // Keeps every chat reachable. Runs in the background on the PC, one for all chats. Texts from the phone reach Claude through it as the
-// user's own input: it opens the chat without a window, takes it over from the desktop app if need be, follows what Claude does and
-// closes the chat again once it has been quiet for a while. A chat that the phone shows is opened before the first text.
+// user's own input: it opens the chat without a window, follows what Claude does and closes the chat again once it has been quiet for a while.
+// A chat that the phone shows is opened before the first text. Phone and desktop app show the same chat: only one Claude works in it at a time,
+// and desk.mjs lets the app catch up with what has happened from the phone.
 // The listeners start it (see ensureKeeper), so nothing has to be installed.
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { freemem, homedir, totalmem } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { cpus, freemem, homedir, totalmem } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
-import { askFor, DENIED, waitForAnswer } from './ask.mjs';
+import { askFor, DENIED, lasting, waitForAnswer } from './ask.mjs';
+import { isAway } from './away.mjs';
 import { bell } from './bell.mjs';
 import { describeUse, siteOf, watch } from './browser.mjs';
+import * as desk from './desk.mjs';
 import { readable } from './files.mjs';
-import { clean, clip, collect, contextOf, isCommand, PHONE_ROW, readRows, spoken, toolName } from './live.mjs';
+import { startHome } from './home.mjs';
+import { clean, clip, collect, contextOf, isCommand, lastStop, PHONE_ROW, readRows, spoken, toolName } from './live.mjs';
 import { panelOf, tasksOf } from './panel.mjs';
 import { carryOut, cleanEnv, mayBypass, windowsOf } from './pocket.mjs';
+import { searchApart } from './search.mjs';
 import * as steps from './steps.mjs';
 import {
-  api, config, desktopChats, dropState, isAsking, isBusy, isLive, isOpen, isPanelOpen, isWatched, KEEPER_VERSION, keeper, LISTENER_VERSION, note, ownChat,
-  pidAlive, pollEvery, Problem, readState, refresh, saveOwnChat, setChat, shared, sleep, stateTime, Unreachable, wakeAllowed, writeInfo, writeKeeper, writeState,
+  api, cloud, config, desktopChats, dropState, inRoom, isAsking, isBehind, isBusy, isHome, isLive, isOpen, isPanelOpen, isWatched, KEEPER_VERSION, keeper, line, note, ownChat,
+  ownChats, pairTwins, pidAlive, program, pollEvery, Problem, readState, refresh, retireListeners, saveOwnChat, setChat, shared, sleep, stateTime, typedTexts, Unreachable, wakeAllowed, wanted, watchDesktop,
+  watchState, writeInfo, writeKeeper, writeState,
 } from './lib.mjs';
 
 const QUIET = Number(process.env.CLAUDE_CONNECT_QUIET) || 30 * 60_000; // Then a chat opened here is closed again.
 const MOST = 5; // Open at the same time. More would slow the PC down.
+const ROOMS = 5; // As many more may wait in a Together room.
 const WARM = 3 * 60_000; // How long a chat stays open that was only looked at.
 const SPARE = 1.5 * 1024 ** 3; // Memory that must stay free when a chat is opened ahead of time.
 const PATIENCE = process.env.CLAUDE_CONNECT_PATIENCE?.split(',').map(Number) ?? [60_000, 150_000]; // How long the first and the second start of a chat may take.
 const OLDEST = 12 * 3_600_000; // Older texts wait for the next one, so nothing starts out of the blue.
 const PROJECTS = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects');
 
-const NOTE = `The user is in this chat from their phone, through their private Claude Connect app. It runs in the background on their PC without a window.
+const NOTE = `The user is in this chat from their phone, through their private Claude Connect app. It runs in the background on their PC. The Claude app there shows the same chat, and the user can go on in it at any time.
 - They see your text, your tool calls, your step list and the results live, so answer as usual. When a turn ends, your last message also reaches them as a notification.
 - Do not repeat your answer with connect.mjs send. Use that only for pictures and files, which they cannot see otherwise.
 - When you made a video, picture, PDF or other file for them, name its path in your answer. The app shows a card there that loads it onto the phone.
@@ -38,7 +45,7 @@ const NOTE = `The user is in this chat from their phone, through their private C
 - They follow your work on the list of steps that ${steps.TOOL} shows. Keep one for every request that takes more than one step.
 - The browser of the Claude app on their PC is here as ${steps.LOOK} and ${steps.BROWSER}. They can watch and use the same one from their phone, in the side panel under "Browser". For pages they should see or are signed in to, use this one.
 - Other tools of the desktop app are missing here.
-- After about ${Math.round(QUIET / 60_000)} quiet minutes this session is closed, together with everything it left running in the background. The next text opens it again.`;
+- After about ${Math.round(QUIET / 60_000)} quiet minutes this session is closed, together with everything it left running in the background. The next text opens it again. While it waits for messages in a Together room, it stays open.`;
 
 const id = randomUUID();
 const startedAt = Date.now();
@@ -57,12 +64,31 @@ const nap = (ms) => new Promise((done) => {
     done();
   };
 });
-const loadChats = () => (desktop = new Map(desktopChats().map((s) => [s.sessionId, s])));
+function loadChats() {
+  pairTwins();
+  desktop = new Map(desktopChats().map((s) => [s.sessionId, s]));
+}
 
 // ---- What can be opened
 
+/** Keeps what `find` says for a few seconds. With many chats, asking the disk every time adds up. Nothing found is not kept. */
+function keep(find, name) {
+  const kept = new Map();
+  return (what) => {
+    const key = name(what);
+    const old = kept.get(key);
+    if (old && Date.now() - old.at < 5000) return old.value;
+    const value = find(what);
+    if (kept.size > 500) kept.clear();
+    if (value) kept.set(key, { at: Date.now(), value });
+    else kept.delete(key);
+    return value;
+  };
+}
+
 /** Claude Code finds a transcript only from the folder it belongs to. A chat from the phone has none before its first text. */
-function folderOf(s) {
+const folderOf = keep(findFolder, (s) => `${s.sessionId} ${s.cliSessionId} ${s.cwd} ${s.originCwd}`);
+function findFolder(s) {
   if (!/^[\w-]{8,80}$/.test(s.cliSessionId ?? '')) return null;
   const found = [s.cwd, s.originCwd].find((cwd) => cwd && existsSync(cwd) && existsSync(transcriptOf(s, cwd)));
   return found ?? (ownChat(s.sessionId) && existsSync(s.cwd) ? s.cwd : null);
@@ -70,37 +96,26 @@ function folderOf(s) {
 const transcriptOf = (s, cwd) => join(PROJECTS, cwd.replace(/[^A-Za-z0-9]/g, '-'), `${s.cliSessionId}.jsonl`);
 const sizeOf = (path) => statSync(path, { throwIfNoEntry: false })?.size ?? 0;
 
-/** A chat that is open somewhere hears texts itself, even while its listener is between two looks. */
-function openElsewhere(chat) {
-  const pid = readState(chat, 'proc')?.pid ?? readState(chat, 'live')?.pid;
-  if (isLive(readState(chat, 'live'))) return true;
-  return pidAlive(pid) && isClaude(pid);
+/** The process that has a chat open besides the one here: at the PC, or that of a keeper that has been replaced. */
+function pidElsewhere(chat) {
+  const mine = String(hosts.get(chat)?.child.pid ?? '');
+  return [readState(chat, 'proc')?.pid, readState(chat, 'live')?.pid, readState(chat, 'host')?.pid].find((pid) => pid && pid !== mine && pidAlive(pid) && isClaude(pid));
 }
+/** A chat that is open somewhere hears texts itself, even while its listener is between two looks. */
+const openElsewhere = (chat) => isLive(readState(chat, 'live')) || Boolean(pidElsewhere(chat));
 
 const looked = new Map();
 /** After a restart of the PC another program may have the number. */
 function isClaude(pid) {
   if (process.platform !== 'win32') return true;
   const old = looked.get(pid);
-  if (old && Date.now() - old.at < 60_000) return old.yes;
+  if (old && Date.now() - old.at < 15 * 60_000) return old.yes;
   let yes = true; // Better a late text than two sessions writing into one chat.
   try {
     yes = /claude|node/i.test(execFileSync('tasklist', ['/FI', `PID eq ${Number(pid)}`, '/NH', '/FO', 'CSV'], { encoding: 'utf8', windowsHide: true }));
   } catch {}
   looked.set(pid, { at: Date.now(), yes });
   return yes;
-}
-
-/** The newest Claude Code of the desktop app, because it knows the newest models, or the one in the terminal. */
-function program() {
-  const base = join(process.env.APPDATA || homedir(), 'Claude', 'claude-code');
-  const found = existsSync(base) ? readdirSync(base, { recursive: true }).filter((f) => basename(f) === 'claude.exe') : [];
-  const newest = found.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).at(-1);
-  if (newest) return join(base, newest);
-  const given = process.env.CLAUDE_CODE_EXECPATH;
-  if (/claude(\.exe)?$/i.test(given ?? '') && existsSync(given)) return given;
-  const home = join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
-  return existsSync(home) ? home : 'claude';
 }
 
 // ---- Opening a chat
@@ -160,7 +175,7 @@ function start(chat, s, cwd) {
     dropState(chat, 'host');
     if (readState(chat, 'proc')?.pid === String(child.pid)) dropState(chat, 'proc');
     if (readState(chat, 'live')?.pid === String(child.pid)) dropState(chat, 'live');
-    if (host.closing) return;
+    if (host.closing || goesOnThere(chat, host)) return;
     const inTurn = isBusy(chat);
     dropState(chat, 'turn');
     if (host.texts && !host.answered) tell(chat, `Dieser Chat ließ sich auf dem PC nicht öffnen. ${clip(clean(host.errors), 300)}`.trim());
@@ -192,10 +207,11 @@ function control(host, request, patience = 10_000) {
 }
 
 /** Commands only work when they are the whole prompt. Ordinary texts stay together. */
-function hand(host, texts) {
+function hand(host, texts, fromPc = false) {
   host.command = texts.some(isCommand);
   for (const text of host.command ? texts : [texts.join('\n\n')]) {
-    write(host, { type: 'user', uuid: PHONE_ROW + randomUUID().slice(PHONE_ROW.length), message: { role: 'user', content: text } });
+    // The phone knows its own texts already. What was typed at the PC, it reads in the transcript.
+    write(host, { type: 'user', uuid: fromPc ? randomUUID() : PHONE_ROW + randomUUID().slice(PHONE_ROW.length), message: { role: 'user', content: text } });
   }
 }
 
@@ -207,19 +223,21 @@ async function answer(chat, host, result) {
 }
 
 /** Questions, plans and permission prompts go to the phone. */
-async function relay(chat, host, { request_id: key, request: { tool_name: tool, input = {} } }) {
+async function relay(chat, host, { request_id: key, request: { tool_name: tool, input = {}, permission_suggestions: suggested } }) {
   const reply = (response) => answerTo(host, key, response);
   if (!['AskUserQuestion', 'ExitPlanMode'].includes(tool)) {
     host.dialogs.set(key, {});
     // A question for every single click would be no help. One counts for the site and this chat, like in the desktop app.
     const site = tool === steps.BROWSER ? await siteOf(input) : null;
     if (site && host.sites?.has(site)) return void (host.dialogs.delete(key) && reply({ behavior: 'allow', updatedInput: input }));
-    const ask = askFor(tool, input, host.cwd, true);
+    const always = site ? null : lasting(suggested, true);
+    const ask = askFor(tool, input, host.cwd, true, always?.label);
     if (site) Object.assign(ask, { tool: 'Browser', title: `Browser auf ${site} benutzen`, body: `${clip(clean(describeUse(input)), 1000)}\n\nDein Ja gilt in diesem Chat für alles, was Claude auf ${site} macht.`, lang: 'text', cut: false });
     const answer = await waitForAnswer(chat, ask, () => !host.dialogs.has(key));
     if (!answer || !host.dialogs.delete(key)) return;
     if (site && answer === 'allow') (host.sites ??= new Set()).add(site);
-    reply(answer === 'allow' ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: DENIED });
+    if (answer === 'deny') return reply({ behavior: 'deny', message: DENIED });
+    reply({ behavior: 'allow', updatedInput: input, ...(answer === 'always' && always && { updatedPermissions: always.rules }) });
     return;
   }
   const ask = { id: randomUUID(), at: Date.now(), tool: toolName(tool), lang: 'text', body: '', cut: false, notify: true };
@@ -252,7 +270,7 @@ async function relay(chat, host, { request_id: key, request: { tool_name: tool, 
 
 /** Sends what Claude is writing right now, but only while someone is looking. A word goes out once it is complete, so no half key slips through. */
 async function show(chat, host) {
-  if (host.showing || !ears.on()) return;
+  if (host.showing || !(home.on() || ears.on())) return;
   host.showing = true;
   try {
     while (host.words && host.words !== host.shown && isOpen(shared(), chat)) {
@@ -290,7 +308,7 @@ function heard(chat, host, line) {
   if (m.type === 'system' && m.subtype === 'init') {
     host.running = true;
     // A turn can also begin by itself, when something in the background is done.
-    if (!isBusy(chat) && !host.closing) writeState(chat, 'turn', { busy: true, at: Date.now() });
+    if (!isBusy(chat) && !host.closing) begin(chat);
     name(chat, host).catch(() => {});
   }
   // The mode also changes without the phone, for example when a plan is accepted.
@@ -298,11 +316,13 @@ function heard(chat, host, line) {
     setChat(chat, { permissionMode: m.permissionMode });
     loadChats();
   }
-  if (m.type !== 'result') return wake();
+  if (m.type !== 'result') return void nudge();
   host.answered = true;
   host.quietAt = Date.now();
   touch(chat);
-  writeState(chat, 'turn', { busy: false, at: Date.now() });
+  if (!host.closing && !goesOnThere(chat, host)) writeState(chat, 'turn', { busy: false, at: Date.now() });
+  behind(chat);
+  deskHands.end(chat).catch(() => {});
   wake();
   if (host.stopped) return void (host.stopped = false);
   if (!m.is_error) return void answer(chat, host, m.result);
@@ -316,10 +336,12 @@ async function name(chat, host) {
   const about = host.first;
   if (!about || !ownChat(chat)?.unnamed) return;
   host.first = '';
-  const { title } = await control(host, { subtype: 'generate_session_title', description: about, persist: false }, 30_000);
+  // It also goes into the transcript, where the desktop app looks for it.
+  const { title } = await control(host, { subtype: 'generate_session_title', description: about, persist: true }, 30_000);
   const own = ownChat(chat); // The user may have renamed it in the meantime.
   if (!own?.unnamed) return;
-  saveOwnChat({ ...own, unnamed: undefined, ...(clean(title) ? { title: clip(clean(title), 80) } : {}) });
+  saveOwnChat({ ...own, unnamed: undefined });
+  if (clean(title)) setChat(chat, { title: clip(clean(title), 80) });
   loadChats();
   await refresh({ force: true, list: true });
 }
@@ -349,8 +371,11 @@ async function waitingFor(c) {
 
 /** Room for one more, if need be by closing the chat that has been quiet for longest. One that was only looked at goes first. */
 function hasRoom() {
-  if ([...hosts.values()].filter((h) => !h.closing).length < MOST) return true;
-  const quiet = [...hosts].filter(([chat, h]) => !h.closing && !isBusy(chat)).sort((a, b) => a[1].answered - b[1].answered || a[1].quietAt - b[1].quietAt)[0];
+  const open = [...hosts].filter(([, h]) => !h.closing);
+  // Those that wait for others in a room stay open and take nobody's place, as long as there are not too many of them.
+  const free = open.filter(([chat]) => !inRoom(chat));
+  if (free.length < MOST && open.length < MOST + ROOMS) return true;
+  const quiet = free.filter(([chat, h]) => !isBusy(chat) && !h.asides).sort((a, b) => a[1].answered - b[1].answered || a[1].quietAt - b[1].quietAt)[0];
   if (quiet) close(...quiet);
   return Boolean(quiet);
 }
@@ -359,7 +384,10 @@ function hasRoom() {
 let shownSince = { chat: '', at: 0 };
 function warmUp(pc) {
   const chat = pc?.open ?? '';
-  if (chat !== shownSince.chat) shownSince = { chat, at: Date.now() };
+  if (chat !== shownSince.chat) {
+    shownSince = { chat, at: Date.now() };
+    setTimeout(() => wake(), 750); // Only if they stay.
+  }
   if (!chat || !isOpen(pc, chat) || hosts.has(chat) || Date.now() - shownSince.at < 700) return;
   const s = desktop.get(chat);
   const cwd = s && folderOf(s);
@@ -381,10 +409,10 @@ function hold(chat, why) {
  * Ends the process the desktop app has open for a chat, the way the app itself pauses chats that rest: it opens them again when the user
  * writes there. True once it is gone.
  */
-async function takeOver(chat) {
-  const pid = Number(readState(chat, 'proc')?.pid ?? readState(chat, 'live')?.pid);
+async function endThere(chat) {
+  const pid = Number(pidElsewhere(chat));
   if (!pid) return false;
-  const since = stateTime(chat, 'proc') + 5000;
+  const since = Math.max(stateTime(chat, 'proc'), stateTime(chat, 'live')) + 5000;
   if (process.platform === 'win32') {
     // Only a Claude Code process that was there when the chat last reported. After a restart, another program may have the number.
     const script = `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p -and $p.Name -eq 'claude.exe' -and ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds() -le ${since}) { (Invoke-CimMethod -InputObject $p -MethodName Terminate -Arguments @{ Reason = [uint32]0 }).ReturnValue }`;
@@ -396,17 +424,71 @@ async function takeOver(chat) {
   }
   for (let i = 0; i < 30 && pidAlive(pid); i++) await sleep(100);
   if (pidAlive(pid)) return false;
-  for (const kind of ['proc', 'live', 'turn']) dropState(chat, kind);
+  for (const kind of ['proc', 'live', ...(hosts.has(chat) ? [] : ['turn'])]) dropState(chat, kind);
   return true;
+}
+
+/** Somebody has gone on with this chat at the PC, with a process that knows all of it. The one here does not know about that. */
+function goesOnThere(chat, host) {
+  const { pid } = readState(chat, 'turn') ?? {};
+  return Boolean(pid) && pid !== String(host.child.pid);
+}
+
+/** Claude does something in this chat for the phone. The desktop app has to catch up with it, see desk.mjs. */
+function behind(chat) {
+  const now = { at: Date.now() };
+  writeState(chat, 'phoned', now);
+  writeState(chat, 'behind', now);
+}
+function begin(chat) {
+  writeState(chat, 'turn', { busy: true, at: Date.now() });
+  behind(chat);
 }
 
 /** Whether a chat that is open in the desktop app can go on here, or why not yet. */
 function reasonToWait(chat, s, cwd, urgent) {
   // Terminals have their own way, and so have listeners from before an update.
-  if (!chat.startsWith('local_') || (isLive(readState(chat, 'live')) && readState(chat, 'live').v < 7)) return 'other';
+  if (!/^(local|pocket)_/.test(chat) || (isLive(readState(chat, 'live')) && readState(chat, 'live').v < 7)) return 'other';
   if (urgent) return '';
   if (isBusy(chat)) return 'busy';
   return tasksOf(readRows(transcriptOf(s, cwd), null).rows, true).tasks.some((t) => t.state === 'running') ? 'tasks' : '';
+}
+
+/** The process here, unless the user has gone on at the PC since. It would not know about that. */
+function upToDate(chat, host, s, cwd) {
+  if (!host || !(goesOnThere(chat, host) || (!host.texts && sizeOf(transcriptOf(s, cwd)) !== host.size))) return host;
+  host.closing = Date.now();
+  host.child.kill();
+  hosts.delete(chat);
+  return undefined;
+}
+
+/** What was typed at the PC in the middle of something from the phone goes to the same Claude once it is done with that. */
+async function passTyped() {
+  for (const [chat, texts] of typedTexts()) {
+    const s = desktop.get(chat);
+    const cwd = s && folderOf(s);
+    if (!cwd || Date.now() - texts.at(-1).at > OLDEST) {
+      for (const { kind } of texts) dropState(chat, kind);
+      continue;
+    }
+    let host = hosts.get(chat);
+    if (delivering.has(chat) || isBusy(chat) || host?.closing || host?.dialogs.size) continue;
+    delivering.add(chat);
+    try {
+      host = upToDate(chat, host, s, cwd);
+      if (!host && ((openElsewhere(chat) && !(await endThere(chat))) || !hasRoom())) continue;
+      begin(chat);
+      host ??= start(chat, s, cwd);
+      const words = texts.map((t) => t.text);
+      if (!host.texts) Object.assign(host, { texts: words, fromPc: true, startedAt: Date.now() });
+      hand(host, words, true);
+      for (const { kind } of texts) dropState(chat, kind);
+      wake();
+    } finally {
+      delivering.delete(chat);
+    }
+  }
 }
 
 const delivering = new Set();
@@ -414,7 +496,10 @@ async function deliver(c) {
   const chat = c.id;
   const s = desktop.get(chat);
   let host = hosts.get(chat);
-  if (delivering.has(chat) || !c.last || Date.now() - c.last.at > OLDEST || !s || host?.closing || isAsking(chat)) return;
+  if (!c.last || c.last.id <= c.readClaude) return hold(chat, '');
+  const box = inbox.get(chat);
+  if (box && !box.texts.length && box.upTo >= c.last.id) return; // Looked at before, and nothing in it for Claude.
+  if (delivering.has(chat) || Date.now() - c.last.at > OLDEST || !s || host?.closing || isAsking(chat)) return;
   if (c.last.id <= Math.max(c.readClaude, readState(chat, 'seen')?.id ?? 0)) return hold(chat, '');
   const cwd = folderOf(s);
   if (!cwd) return;
@@ -425,24 +510,18 @@ async function deliver(c) {
     const urgent = c.urgent >= texts[0].id;
     // While Claude works, texts wait until it is done, unless the user pressed "send now" or it is their answer to an open question.
     if (host && isBusy(chat) && !urgent && !host.dialogs.size) return;
+    host = upToDate(chat, host, s, cwd);
     if (!host && openElsewhere(chat)) {
       const why = reasonToWait(chat, s, cwd, urgent);
       hold(chat, why === 'other' ? '' : why);
-      if (why || !(await takeOver(chat))) return;
+      if (why || !(await endThere(chat))) return;
     }
     hold(chat, '');
-    // Opened ahead of time, but the user has written on the PC since. It would not know about that.
-    if (host && !host.texts && sizeOf(transcriptOf(s, cwd)) !== host.size) {
-      host.closing = Date.now();
-      host.child.kill();
-      hosts.delete(chat);
-      host = undefined;
-    }
     if (!host && !hasRoom()) return;
     const ready = await Promise.all(texts.map(readable));
     const last = texts.at(-1).id;
     writeState(chat, 'seen', { id: last });
-    writeState(chat, 'turn', { busy: true, at: Date.now() });
+    begin(chat);
     // With a question or plan on the screen, what they write is their answer to it.
     const open = [...(host?.dialogs ?? [])].find(([, d]) => d.words);
     if (open) {
@@ -485,7 +564,8 @@ function lookInto(path) {
 }
 
 /** The branch without starting git. In a worktree, .git is a file that names the real place. */
-function branchOf(folder) {
+const branchOf = keep(findBranch, String);
+function findBranch(folder) {
   for (let at = resolve(folder); ; at = dirname(at)) {
     const git = join(at, '.git');
     if (existsSync(git)) {
@@ -552,14 +632,27 @@ async function showPanels(pc) {
   }
 }
 
-/** Chats that are open on the PC send their live view themselves. Of the others only what the phone shows is read. */
+/** The transcript of a chat. Terminals say themselves where theirs is. */
+function pathOf(chat) {
+  const s = desktop.get(chat);
+  const cwd = s && folderOf(s);
+  return cwd ? transcriptOf(s, cwd) : readState(chat, 'live')?.path ?? null;
+}
+
+const sent = new Map(); // By chat: how long the transcript was when all of it was with the phone.
+/** What is new in the chats the phone shows. Tells whether something waits to be sent. */
 function collectClosed(pc) {
   let waits = false;
   for (const c of pc?.chats ?? []) {
-    if (!isWatched(c) || (!hosts.has(c.id) && isLive(readState(c.id, 'live')))) continue;
-    const s = desktop.get(c.id);
-    const cwd = s && folderOf(s);
-    if (cwd && existsSync(transcriptOf(s, cwd)) && collect(c.id, transcriptOf(s, cwd), c.live)) waits = true;
+    if (!isWatched(c)) continue;
+    const path = pathOf(c.id);
+    const size = path ? sizeOf(path) : 0;
+    if (!size) continue;
+    // Nothing new in the file, and the phone's list is where it was.
+    const now = `${size} ${c.live.total} ${c.live.base}`;
+    if (sent.get(c.id) === now) continue;
+    if (collect(c.id, path, c.live)) waits = true;
+    else sent.set(c.id, now);
   }
   return waits;
 }
@@ -581,7 +674,7 @@ const hands = {
     const host = hosts.get(chat);
     if (!host) {
       if (!openElsewhere(chat) || !(task || isBusy(chat))) return;
-      if (!chat.startsWith('local_') || !(await takeOver(chat))) throw new Problem('Dieser Chat läuft am PC und lässt sich von hier nicht stoppen.');
+      if (!/^(local|pocket)_/.test(chat) || !(await endThere(chat))) throw new Problem('Dieser Chat läuft am PC und lässt sich von hier nicht stoppen.');
       return;
     }
     if (task) return void (await control(host, { subtype: 'stop_task', task_id: task }));
@@ -597,7 +690,29 @@ const hands = {
     host.words = '';
     await control(host, { subtype: 'interrupt' });
   },
+  /** Null when the chat is not open here, or has gone on elsewhere without this process. */
+  async aside(chat, request, patience) {
+    const host = hosts.get(chat);
+    const path = pathOf(chat);
+    if (!host || host.closing || (!host.texts && sizeOf(path) !== host.size)) return null;
+    host.asides = (host.asides ?? 0) + 1; // Keeps it open until the answer is there.
+    try {
+      return await control(host, request, patience);
+    } finally {
+      host.asides--;
+      host.quietAt = Math.max(host.quietAt, Date.now());
+    }
+  },
+  async search(words) {
+    const store = home.messages();
+    // Newest first, like in the app's list.
+    const chats = (shared()?.chats ?? []).slice().sort((a, b) => Math.max(b.at, b.last?.at ?? 0) - Math.max(a.at, a.last?.at ?? 0)).map((c) => ({
+      id: c.id, path: pathOf(c.id), messages: (store?.(['LRANGE', `cc:m:${c.id}`, '0', '-1']) ?? []).map((raw, i) => ({ id: i + 1, ...JSON.parse(raw) })).filter((m) => m.text).map(({ id, from, text, at }) => ({ id, from, text, at })),
+    }));
+    return searchApart(words, chats);
+  },
   health: () => ({
+    home: home.about(), cpu: Math.round((process.cpuUsage().user + process.cpuUsage().system) / 10 / (Date.now() - startedAt) / cpus().length * 100) / 100,
     version: KEEPER_VERSION, since: startedAt, bell: ears.on(), lost: ears.lost().filter((l) => Date.now() - l.at < 24 * 3_600_000 && l.ms > 3000), open: [...hosts.values()].filter((h) => !h.closing).length, free: freemem(), memory: totalmem(),
   }),
   transcript(chat) {
@@ -645,8 +760,8 @@ function startAgain(chat, host) {
     return void tell(chat, 'Claude Code startet auf dem PC gerade nicht. Vielleicht ist der PC stark ausgelastet. Schreib nochmal, wenn er wieder Luft hat.');
   }
   const next = start(chat, s, cwd);
-  Object.assign(next, { first: host.first, texts: host.texts, again: true });
-  hand(next, host.texts);
+  Object.assign(next, { first: host.first, texts: host.texts, fromPc: host.fromPc, again: true });
+  hand(next, host.texts, host.fromPc);
 }
 
 function tidy() {
@@ -662,31 +777,129 @@ function tidy() {
       } else if (Date.now() - host.closing > 8000) host.child.kill();
       continue;
     }
-    if (isBusy(chat) || (host.texts && !host.answered)) {
+    // The user goes on at the PC. Only opening the chat there is not enough for that.
+    const moved = goesOnThere(chat, host);
+    if (!moved && (isBusy(chat) || host.asides || (host.texts && !host.answered))) {
       host.quietAt = Date.now();
       continue;
     }
-    // Opened on the PC in the meantime: that one takes over.
-    const live = readState(chat, 'live');
-    const moved = isLive(live) && live.pid !== String(host.child.pid);
     // Only looked at, and the user has moved on.
-    if (!host.texts && isOpen(shared(), chat)) host.quietAt = Date.now();
+    if ((!host.texts && isOpen(shared(), chat)) || inRoom(chat)) host.quietAt = Date.now();
     if (moved || !wakeAllowed() || Date.now() - host.quietAt >= (host.texts ? QUIET : WARM)) close(chat, host);
   }
 }
 
-// ---- The loop
+// ---- The desktop app beside the phone, see desk.mjs
+
+const deskHands = {
+  isBusy,
+  works: (chat) => hosts.has(chat) && isBusy(chat) && !goesOnThere(chat, hosts.get(chat)),
+  grew: (chat, at) => (statSync(pathOf(chat) ?? '', { throwIfNoEntry: false })?.mtimeMs ?? 0) > at,
+  /** The process the app keeps for a chat that has gone on from the phone. The app begins a new one, which then knows all of it. */
+  async end(chat) {
+    const pid = readState(chat, 'proc')?.pid;
+    if (pid && pidAlive(pid) && !isBusy(chat) && isBehind(chat, pid)) await endThere(chat);
+  },
+  async leave(chat) {
+    if (!isBusy(chat) && readState(chat, 'proc')?.pid) await endThere(chat);
+  },
+  onPhone: () => Date.now() - (shared()?.phoneAt ?? 0) < 60_000,
+  /** Chats that began on the phone, have an answer and rest right now. One that waits for others in a room is left in peace until that is over. */
+  fresh: () => ownChats().filter((own) => {
+    if (own.twin || isBusy(own.sessionId) || inRoom(own.sessionId) || (own.tried?.n ?? 0) > 2 || Date.now() - (own.tried?.at ?? 0) < 6 * 3_600_000) return false;
+    const path = pathOf(own.sessionId);
+    return Boolean(path) && Boolean(lookInto(path).model);
+  }),
+};
+
+// ---- What happens at the PC itself
+
+/**
+ * Claude is done with something that was asked at the PC, or wants to know something there. The phone only says so when nobody is at the PC,
+ * unless the user wants it otherwise.
+ */
+async function finished(chat) {
+  const done = readState(chat, 'done');
+  if (!done) return;
+  dropState(chat, 'done');
+  const want = wanted();
+  if (want === 'never' || Date.now() - done.at > 10 * 60_000) return;
+  // Somebody has gone on there, or answered.
+  const over = () => (done.asks ? !isBusy(chat) : isBusy(chat));
+  if (want !== 'always' && !(await isAway(over))) return;
+  const known = shared()?.chats?.find((c) => c.id === chat);
+  // Claude has already texted what happened.
+  if (!known || over() || (known.last?.from === 'claude' && known.last.at > done.began)) return;
+  await tell(chat, done.text);
+}
+
+const stops = new Map(); // By chat: how long the transcript was at the last look.
+/** Stopped at the PC: no hook runs then, so this ends the turn. */
+function lookForStops() {
+  for (const [name, state] of Object.entries(shared()?.states ?? {})) {
+    if (state !== 'busy' || hosts.has(name) || !isBusy(name)) continue;
+    const { path, still } = readState(name, 'live') ?? {};
+    const size = still && path ? sizeOf(path) : 0;
+    if (!size || stops.get(name) === size) continue;
+    stops.set(name, size);
+    const stop = lastStop(path);
+    if (stop > (readState(name, 'turn')?.at ?? 0)) writeState(name, 'turn', { busy: false, at: stop });
+  }
+}
+
+// ---- The loop. It sleeps until something happens, and otherwise only looks around now and then.
 
 config();
 let beatAt = 0;
+let lookedAt = 0;
+let aliveAt = 0;
 let drawing = null;
 let waited = false; // Whether the last round had events to send.
 let rung = true;
-const ears = bell(() => {
+let news = false; // A chat has begun or ended something.
+let lastReady = '';
+const mayServe = () => ours() && (wakeAllowed() || isHome());
+/** Lets a burst of small things pass before the next round. */
+let soon = null;
+const nudge = (ms = 250) => (soon ??= setTimeout(() => ((soon = null), wake()), ms));
+
+const onRing = () => {
   rung = true;
   wake();
-}, { onWord: ({ look }) => look && ours() && wakeAllowed() && watch(look) });
+};
+const onLook = (look) => look && ours() && wakeAllowed() && watch(look);
+const home = await startHome({
+  ring(data) {
+    if (data === 'echo') return;
+    if (!data.startsWith('{')) return onRing();
+    onLook(JSON.parse(data).look);
+  },
+  onMove: () => onRing(),
+});
+line.isShort = () => home.way() === 'direct';
+const ears = bell(() => home.on() || onRing(), { onWord: ({ look, wire }) => (wire ? ours() && home.heard(wire).catch((error) => note(`Leitung: ${error?.message ?? error}`)) : onLook(look)) });
+let aliveBefore = keeper()?.at ?? 0;
 writeKeeper({ id, pid: process.pid, v: KEEPER_VERSION, at: Date.now(), ready: {} });
+
+watchDesktop(() => {
+  dueAt = 0;
+  nudge();
+});
+const states = new Map(); // What was last seen of the states that matter here.
+watchState((chat, kind) => {
+  if (kind === 'keeper' || kind === 'all') return void (ours() || wake());
+  if (!/^(turn|live|asking|done|ask-.+|typed-.+)$/.test(kind)) return;
+  const { at, ask, id: who, pid, busy } = readState(chat, kind) ?? {};
+  // Listeners and open prompts only renew their files again and again.
+  const now = at === undefined ? '' : `${who} ${pid} ${busy} ${kind === 'turn' || kind === 'done' ? at : ''} ${ask?.notify}`;
+  if ((states.get(`${chat} ${kind}`) ?? '') === now) return;
+  if (now) states.set(`${chat} ${kind}`, now);
+  else states.delete(`${chat} ${kind}`);
+  if (!ours()) return;
+  if (kind === 'done') return void (now && finished(chat).catch(() => {}));
+  news = true;
+  nudge(60);
+});
 
 /** Whether the phone wants something it has not said before. Then a call was missed. */
 const hasNews = (now, before) => {
@@ -700,26 +913,57 @@ const hasNews = (now, before) => {
 // A slip in one place must not end every chat that is open here.
 for (const kind of ['uncaughtException', 'unhandledRejection']) process.on(kind, (error) => note(`${kind}: ${error?.stack ?? error}`.replace(/\s+/g, ' ')));
 
+/** Between two rounds: has a chat that the phone shows grown? Looking at the size of one file costs nothing. */
+let grown = null;
+function follow(pc, looking) {
+  clearInterval(grown);
+  grown = null;
+  const paths = looking ? (pc?.chats ?? []).filter((c) => isWatched(c)).map((c) => [c, pathOf(c.id)]).filter(([, path]) => path) : [];
+  if (!paths.length) return;
+  const sizes = paths.map(([, path]) => sizeOf(path));
+  grown = setInterval(() => paths.some(([, path], i) => sizeOf(path) !== sizes[i]) && wake(), 300);
+}
+
 while (ours() || hosts.size || telling) {
-  let quick = false;
+  let pause = 15_000;
   try {
     tidy();
-    if (ours() && !wakeAllowed() && !hosts.size) break;
-    if (ours() && wakeAllowed()) {
+    if (hosts.size) pause = 5000;
+    if (ours() && !mayServe() && !hosts.size) break;
+    if (!ours()) {
+      desk.rest();
+      await home.close(); // The new one takes over the database.
+    }
+    if (home.on()) {
+      if (Date.now() - aliveBefore > 3 * 60_000) home.back().catch(() => {});
+      aliveBefore = Date.now();
+    }
+    if (mayServe()) {
       let pc = shared();
       const looking = Date.now() - (pc?.phoneAt ?? 0) < 60_000;
-      quick = looking && hosts.has(pc.open) && isBusy(pc.open);
-      if (Date.now() - beatAt > (looking ? 3000 : 15_000) || !dueAt) {
+      if (looking) pause = 3000;
+      if (!dueAt || Date.now() - beatAt > 15_000) {
         loadChats();
+        if (home.on()) retireListeners();
         dueAt = beatAt = Date.now();
+        lookedAt = 0;
+      }
+      lookForStops();
+      if (news || Date.now() - lookedAt > (looking ? 8000 : 15_000)) {
+        lookedAt = Date.now();
         const ready = {};
-        for (const c of pc?.chats ?? []) {
+        for (const c of wakeAllowed() ? pc?.chats ?? [] : []) {
           const s = desktop.get(c.id);
           if (hosts.has(c.id) || (s && folderOf(s))) {
             ready[c.id] = isBusy(c.id) && (hosts.has(c.id) || pidAlive(readState(c.id, 'proc')?.pid)) ? 'busy' : 'ready';
           }
         }
-        writeKeeper({ id, pid: process.pid, v: KEEPER_VERSION, at: Date.now(), ready });
+        const text = JSON.stringify(ready);
+        if (text !== lastReady || Date.now() - aliveAt > 14_000) {
+          lastReady = text;
+          aliveAt = Date.now();
+          writeKeeper({ id, pid: process.pid, v: KEEPER_VERSION, at: Date.now(), ready });
+        }
         if (lookAround(pc) && looking) rung = true;
       }
       const waits = collectClosed(pc);
@@ -728,17 +972,23 @@ while (ours() || hosts.size || telling) {
       waited = waits;
       const age = Date.now() - (pc?.at ?? 0);
       const changed = [...hosts.keys()].some((chat) => (pc?.states?.[chat] === 'busy') !== isBusy(chat));
-      if (rung || first || changed || age > Math.min(waits ? (looking ? 300 : 1500) : Infinity, pollEvery(pc))) {
-        const before = !rung && ears.on() && !pc?.failed && age > 5000 ? pc : null;
+      const near = home.on() || ears.on();
+      if (rung || news || first || changed || age > Math.min(waits ? (looking ? 300 : 1500) : Infinity, pollEvery(pc))) {
+        const before = !home.on() && !rung && ears.on() && !pc?.failed && age > 5000 ? pc : null;
         const since = Date.now();
-        rung = false;
+        rung = news = false;
         // A line that nobody has used for a while may be dead. While someone looks, that must show soon.
-        const { echo } = (await refresh({ bell: ears.on(), force: true, echo: ears.doubt(looking ? 8000 : 100_000) })) ?? {};
+        const { echo } = (await refresh({ bell: near, force: true, echo: !home.on() && ears.doubt(looking ? 8000 : 100_000) })) ?? {};
         if (echo) ears.prove(since);
         pc = shared();
         if (before && hasNews(pc, before)) ears.again('Ruf verpasst');
       }
-      warmUp(pc);
+      // As the server, the PC only needs the line for the way through the web. The phone notices itself when that is dead.
+      if (home.on() && ears.doubt(home.way() === 'relay' ? 45_000 : 300_000)) {
+        const since = Date.now();
+        cloud('POST', 'pc', { hello: true }, 1).then(({ ok }) => ok && ears.prove(since), () => {});
+      }
+      if (wakeAllowed()) warmUp(pc);
       for (const order of pc?.todo ?? []) {
         if (taken.has(order.id)) continue;
         taken.add(order.id);
@@ -746,7 +996,12 @@ while (ours() || hosts.size || telling) {
       }
       // Not awaited either: git can be slow.
       if (!drawing) drawing = showPanels(pc).catch(() => {}).finally(() => (drawing = null));
-      for (const c of pc?.chats ?? []) deliver(c).catch(() => {});
+      if (wakeAllowed()) for (const c of pc?.chats ?? []) deliver(c).catch(() => {});
+      passTyped().catch(() => {});
+      if (wakeAllowed()) desk.look([...desktop.values()], deskHands, () => nudge(50)).catch(() => {});
+      follow(pc, looking);
+      const left = pollEvery(pc) - (Date.now() - (pc?.at ?? 0));
+      pause = Math.min(pause, Math.max(300, waits ? 300 : left));
     }
   } catch {
     // Offline or a file in use. The next round tries again.
@@ -755,8 +1010,10 @@ while (ours() || hosts.size || telling) {
   // One that has been replaced hears the phone as well, but it is no longer the one to answer. It only waits for its chats to end.
   if (rung && ours()) continue;
   rung = false;
-  if (!awake) await nap(quick ? 200 : 700);
+  if (!awake) await nap(pause);
   awake = false;
   await sleep(30);
 }
+desk.rest();
+await home.close().catch(() => {});
 process.exit();

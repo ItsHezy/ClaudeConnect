@@ -2,13 +2,15 @@
   "name": "claude-connect",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev": "node dev.mjs",
     "skill": "node -e \"require(String.raw`fs`).cpSync(String.raw`../skill/together`,String.raw`public/together/skill`,{recursive:true})\"",
     "test": "node --test"
   },
-  "dependencies": {
+  "devDependencies": {
     "web-push": "4.0.0"
   }
 }

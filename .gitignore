@@ -10,3 +10,7 @@ keystore.properties
 *.jks
 *.apk
 .local/
+dist/
+android/env.sh
+server/public/version.json
+.claude/

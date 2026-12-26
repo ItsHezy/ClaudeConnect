@@ -166,7 +166,7 @@ private fun PanelList(repo: Repo, state: AppState, chat: Chat, actions: PanelAct
         }
 
         item { Title("Umgebung") }
-        item { Fact(R.drawable.ic_computer, if (info?.pc == true) "Am PC offen" else "Lokal", chat.status) }
+        item { Fact(R.drawable.ic_computer, if (info?.pc == true) "Auch am PC offen" else "Lokal", chat.status) }
         (panel?.folder ?: info?.folder)?.takeIf { it.isNotEmpty() }?.let { item { Fact(R.drawable.ic_folder, it.substringAfterLast('\\').substringAfterLast('/').ifEmpty { it }, it) } }
         (panel?.branch?.ifEmpty { null } ?: info?.branch)?.takeIf { it.isNotEmpty() }?.let { item { Fact(R.drawable.ic_branch, it, "") } }
         item { Entry(R.drawable.ic_save, "Dateien aufs Handy laden", note = "Videos, Bilder und alles andere vom PC", onClick = actions.onFiles) }
@@ -174,7 +174,7 @@ private fun PanelList(repo: Repo, state: AppState, chat: Chat, actions: PanelAct
             item {
                 Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val name = state.about?.models?.find { it.id == info.model.substringBefore('[') }?.name ?: modelName(info.model)
-                    Pill(null, listOf(name, effortName(info.effort)).filter { it.isNotEmpty() }.joinToString(" · "), color = Pocket.Text, back = Pocket.Card, onClick = actions.onModel)
+                    ModelPill(name, info.effort, full = true, color = Pocket.Text, back = Pocket.Card, onClick = actions.onModel)
                     val mode = modeOf(info.mode)
                     Pill(mode.icon, mode.short, color = if (info.mode == "bypassPermissions") Pocket.Amber else Pocket.Text, back = Pocket.Card, onClick = actions.onMode)
                 }
@@ -329,7 +329,7 @@ private fun <T> following(key: Any, running: Boolean, get: suspend () -> T): Pai
             value = try {
                 get() to null
             } catch (e: IOException) {
-                value.first to if (e is Repo.Refused) e.message else "Der Server ist gerade nicht erreichbar."
+                value.first to if (e is Repo.Refused || e is PcAway) e.message else "Dein PC ist gerade nicht erreichbar."
             }
             // Once more after the end, for the last lines.
             val last = !busy

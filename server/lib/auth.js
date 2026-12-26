@@ -21,8 +21,12 @@ export const forgetPhone = () => {
   remembered = { hash: null, until: 0 };
 };
 
+/** Requests whose sender is known already, because they did not come through the web: by request, who it is. */
+export const known = new WeakMap();
+
 /** Returns 'claude', 'phone' or null. */
 export async function roleOf(request) {
+  if (known.has(request)) return known.get(request);
   const token = /^Bearer (\S+)$/.exec(request.headers.get('authorization') ?? '')?.[1];
   if (!token) return null;
   const hash = sha256(token);

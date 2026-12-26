@@ -3,7 +3,7 @@
 // Claude tools. Pictures and keys only pass through the server, nobody stores them.
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { api, note, Problem, readState, sleep, writeState } from './lib.mjs';
+import { api, line, note, Problem, readState, sleep, writeState } from './lib.mjs';
 
 const SOURCE = fileURLToPath(new URL('browser.cs', import.meta.url));
 const LEASE = 14_000; // The phone reports every few seconds while somebody looks.
@@ -125,8 +125,9 @@ const nap = (ms) => new Promise((done) => {
 let used = null;
 function count(bytes) {
   const month = new Date().toISOString().slice(0, 7);
-  used ??= readState('browser', 'used');
-  if (used?.month !== month) used = { month, bytes: 0 };
+  used ??= { ...readState('browser', 'used') };
+  if (used.month !== month) used = { month, bytes: 0 };
+  if (line.isShort()) return 0; // Straight to the phone, so nobody counts.
   used.bytes += bytes;
   if (bytes && Date.now() - (used.savedAt ?? 0) > 10_000) {
     used.savedAt = Date.now();
@@ -195,6 +196,7 @@ async function film() {
   let still = false; // The last look showed nothing new.
   let rough = false;
   let movingSince = 0;
+  let slipped = false;
   try {
     while (view && Date.now() - view.at < LEASE) {
       if (me !== view) {
@@ -214,7 +216,14 @@ async function film() {
       try {
         if (month > MONTH[1]) throw Object.assign(new Error(), { word: 'month' });
         shot = await ask('look', { all: me.all, fine: still && rough, width: me.width });
+        slipped = false;
       } catch (error) {
+        // Windows sometimes fails once for no reason.
+        if ((error.word ?? 'error') === 'error' && !slipped) {
+          slipped = true;
+          await nap(300);
+          continue;
+        }
         shot = { state: error.word ?? 'error' };
       }
       const { parts = [], data = Buffer.alloc(0), idle = 0, w = 0, h = 0 } = shot;

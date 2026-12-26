@@ -86,6 +86,14 @@ object Notifications {
         )
     }
 
+    /** The app has updated itself, which closes it. */
+    fun updated(context: Context) = post(
+        context, "update", LOADED_ID,
+        base(context, LOADED_CHANNEL).setCategory(NotificationCompat.CATEGORY_STATUS).setPriority(NotificationCompat.PRIORITY_DEFAULT).setSilent(true)
+            .setContentTitle("Version ${BuildConfig.VERSION_NAME} ist installiert").setContentText("Tippe, um Claude Connect wieder zu öffnen.")
+            .setContentIntent(PendingIntent.getActivity(context, 3, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE)),
+    )
+
     /** Shows what one would look and sound like right now. */
     fun test(context: Context) {
         val options = context.repo.state.value.options

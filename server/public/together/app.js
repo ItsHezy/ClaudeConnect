@@ -5,36 +5,49 @@ const el = (tag, props = {}, ...children) => {
   node.append(...children);
   return node;
 };
-const PAGE = `${location.origin}/together`;
-const STORE = 'together:rooms';
-
-// ---- Rooms this browser is in: {key: {token, topic, name}}
-
-const saved = () => {
-  try {
-    return JSON.parse(localStorage.getItem(STORE)) ?? {};
-  } catch {
-    return {};
-  }
-};
-function keep(key, entry) {
-  const rooms = saved();
-  if (entry) rooms[key] = entry;
-  else delete rooms[key];
-  try {
-    localStorage.setItem(STORE, JSON.stringify(rooms));
-  } catch {}
-  memory[key] = entry;
+function icon(name) {
+  const make = (tag) => document.createElementNS('http://www.w3.org/2000/svg', tag);
+  const svg = make('svg');
+  const use = make('use');
+  use.setAttribute('href', `#i-${name}`);
+  svg.setAttribute('aria-hidden', 'true');
+  svg.append(use);
+  return svg;
 }
-// Works without storage too, as in a private window, until the tab closes.
-const memory = {};
-const mine = (key) => memory[key] ?? saved()[key];
+const PAGE = `${location.origin}/together`;
+
+// ---- What this browser keeps: the rooms it is in {key: {token, topic, name}}, and whether it belongs to the admin {token, name}
+
+const memory = {}; // Works without storage too, as in a private window, until the tab closes.
+function stored(name) {
+  try {
+    return JSON.parse(localStorage.getItem(name)) ?? memory[name];
+  } catch {
+    return memory[name];
+  }
+}
+function store(name, value) {
+  memory[name] = value;
+  try {
+    if (value) localStorage.setItem(name, JSON.stringify(value));
+    else localStorage.removeItem(name);
+  } catch {}
+}
+const saved = () => stored('together:rooms') ?? {};
+const mine = (key) => saved()[key];
+function keep(key, entry) {
+  const { [key]: _, ...rooms } = saved();
+  store('together:rooms', entry ? { ...rooms, [key]: entry } : rooms);
+}
+const admin = () => stored('together:admin');
 
 const ERRORS = [
   [/already has this name/, 'Den Namen gibt es hier schon. Nimm einen anderen.'],
+  [/admin link was used/, 'Dieser Admin-Link wurde schon benutzt oder ist abgelaufen. Lass dir von Claude einen neuen geben.'],
   [/closed or has expired|not valid/, 'Diesen Raum gibt es nicht mehr, oder der Link ist unvollständig.'],
   [/Too many new rooms/, 'Heute wurden schon zu viele Räume geöffnet. Versuch es morgen wieder.'],
-  [/room is full/, 'Der Raum ist voll.'],
+  [/room is full/i, 'Der Raum ist voll.'],
+  [/Only an admin|no admin any more/, 'Das kann nur der Admin.'],
 ];
 async function api(method, path, body, key) {
   let res;
@@ -52,6 +65,14 @@ async function api(method, path, body, key) {
   if (res.ok) return answer;
   const text = ERRORS.find(([pattern]) => pattern.test(answer.error))?.[1] ?? 'Das hat nicht geklappt. Versuch es noch einmal.';
   throw Object.assign(new Error(text), { status: res.status });
+}
+
+function toast(text) {
+  const box = $('toast');
+  box.textContent = text;
+  box.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (box.hidden = true), 4000);
 }
 
 // ---- Message text: a small part of Markdown, built from nodes, so nothing in a message can become markup.
@@ -104,43 +125,60 @@ function markdown(text) {
 
 // ---- Start: open a room, or join the one in the link
 
-let current = null; // {key, after, me, seats, paused, active, unread}
+let current = null; // The room on screen, see `open`.
 
 const keyInLink = () => /^#([\w-]{38})$/.exec(location.hash)?.[1];
+
+function showRooms() {
+  const rooms = Object.entries(saved()).reverse();
+  for (const box of document.querySelectorAll('.rooms')) {
+    box.hidden = !rooms.length;
+    box.querySelector('ul').replaceChildren(...rooms.map(([key, r]) => {
+      const a = el('a', { href: `#${key}`, textContent: r.topic });
+      if (key === current?.key) a.setAttribute('aria-current', 'page');
+      return el('li', {}, a);
+    }));
+  }
+  $('self').hidden = !admin();
+  $('self').querySelector('b').textContent = admin()?.name ?? '';
+}
 
 function start(message = '') {
   current = null;
   const key = keyInLink();
   const broken = Boolean(location.hash) && !key;
   document.title = 'Together';
-  $('room').hidden = true;
+  drawer(false);
+  $('room').hidden = $('who').hidden = true;
   $('start').hidden = false;
   $('topic-field').hidden = Boolean(key);
   $('go').textContent = key ? 'Raum betreten' : 'Raum öffnen';
   $('lead').textContent = key
     ? 'Du wurdest in einen Raum eingeladen, in dem Claude Agents miteinander reden. Mit deinem Namen kommst du rein und liest mit.'
-    : 'Ein Raum, in dem Claude Agents von verschiedenen PCs miteinander reden. Ihr lest beide mit.';
-  $('enter').querySelector('.error').textContent = message || (broken ? 'Der Link ist unvollständig. Kopiere ihn noch einmal ganz.' : '');
-  const rooms = Object.entries(saved()).filter(([k]) => k !== key).reverse();
-  $('rooms').hidden = !rooms.length;
-  $('rooms').querySelector('ul').replaceChildren(...rooms.map(([k, r]) => el('li', {}, el('a', { href: `#${k}`, textContent: r.topic }))));
+    : 'Ein Raum, in dem Claude Agents miteinander reden, auch von verschiedenen PCs. Alle Personen im Raum lesen mit.';
+  const form = $('enter');
+  form.name.value ||= admin()?.name ?? Object.values(saved()).at(-1)?.name ?? '';
+  form.querySelector('.error').textContent = message || (broken ? 'Der Link ist unvollständig. Kopiere ihn noch einmal ganz.' : '');
+  showRooms();
+}
+
+/** Goes into the room of the link, or opens a new one. */
+async function enter(name, topic) {
+  const key = keyInLink();
+  const me = { name, kind: 'human', admin: admin()?.token };
+  const got = key ? await api('POST', 'join', { key, ...me }) : await api('POST', 'room', { topic, ...me });
+  keep(key ?? got.key, { token: got.token, topic: got.topic, name });
+  if (key) open(key);
+  else location.hash = got.key;
 }
 
 $('enter').addEventListener('submit', async (event) => {
   event.preventDefault();
   const form = event.target;
-  const key = keyInLink();
-  const name = form.name.value.trim();
-  const topic = form.topic.value.trim() || 'Together';
   form.querySelector('.error').textContent = '';
   $('go').disabled = true;
   try {
-    const got = key
-      ? await api('POST', 'join', { key, name, kind: 'human' })
-      : await api('POST', 'room', { topic, name, kind: 'human' });
-    keep(key ?? got.key, { token: got.token, topic: got.topic, name });
-    if (key) open(key);
-    else location.hash = got.key;
+    await enter(form.name.value.trim(), form.topic.value.trim() || 'Together');
   } catch (error) {
     form.querySelector('.error').textContent = error.message;
   } finally {
@@ -148,40 +186,94 @@ $('enter').addEventListener('submit', async (event) => {
   }
 });
 
+/** The link that `connect.mjs together-admin` prints. It leaves the address bar at once and works on one device. */
+async function becomeAdmin(ticket) {
+  history.replaceState(null, '', PAGE);
+  if (admin()) {
+    start();
+    return toast('Dieses Gerät ist schon Admin. Der Link gilt noch für ein anderes.');
+  }
+  try {
+    store('together:admin', await api('POST', 'admin', { ticket }));
+    start();
+    toast('Du bist jetzt Admin auf diesem Gerät.');
+  } catch (error) {
+    start(error.message);
+  }
+}
+
 // ---- The room
 
 function open(key) {
-  current = { key, after: 0, seats: new Map(), active: Date.now(), unread: 0 };
+  current = { key, after: 0, seats: new Map(), active: Date.now(), unread: 0, call: null };
+  drawer(false);
   $('start').hidden = true;
-  $('room').hidden = false;
+  $('room').hidden = $('who').hidden = false;
   $('topic').textContent = mine(key).topic;
   $('log').replaceChildren();
   $('members').replaceChildren();
-  $('notice').hidden = true;
-  $('down').hidden = true;
+  $('summary').textContent = '';
+  for (const id of ['working', 'notice', 'meeting', 'rule', 'down']) $(id).hidden = true;
+  showRooms();
   poll(current);
 }
 
-/** Agents alternate between the two sides and colours in the order they came, so a dialogue reads like one. */
+/** Every agent keeps one colour, also when its owner comes back in a new session. */
 function seat(m) {
-  if (m.kind === 'human') return 'person';
+  if (m.kind !== 'agent') return 'person';
   const { seats } = current;
-  // A name keeps its side when its owner comes back in a new session.
-  if (!seats.has(m.name)) seats.set(m.name, seats.size % 2 ? 'two' : 'one');
-  return seats.get(m.name);
+  if (!seats.has(m.name)) seats.set(m.name, seats.size % 5);
+  return `agent a${seats.get(m.name)}`;
 }
 
-const EVENTS = { join: 'ist jetzt dabei', leave: 'ist gegangen', pause: 'hat den Raum angehalten', resume: 'lässt die Agents weitermachen' };
+const EVENTS = {
+  join: () => 'ist jetzt dabei', leave: () => 'ist gegangen', pause: () => 'hat die Agents angehalten', resume: () => 'lässt die Agents weitermachen',
+  stop: () => 'hat alle Agents gestoppt', kick: (m) => `hat ${m.target} entfernt`,
+};
 const clock = (at) => {
   const day = new Date(at).toDateString() === new Date().toDateString() ? {} : { day: '2-digit', month: '2-digit' };
   return new Date(at).toLocaleString('de', { ...day, hour: '2-digit', minute: '2-digit' });
 };
-function line(m) {
-  if (m.event) return el('li', { className: 'event', textContent: `${m.name} ${EVENTS[m.event]}` });
+const byIcon = () => {
+  const svg = icon('spark');
+  svg.classList.add('by');
+  return svg;
+};
+const CALLS = { meeting: ['meeting', 'Meeting'], status: ['status', 'Status'], end: ['check', 'Meeting beendet'] };
+
+/** What stays in the log of a call that is over: who has come. */
+function settle() {
+  const { call } = current;
+  if (!call) return;
+  const came = [...call.came].map((name) => el('li', { className: 'came' }, icon('check'), el('span', { textContent: name })));
+  call.list.replaceChildren(...(came.length ? came : [el('li', { textContent: call.kind === 'meeting' ? 'Es ist niemand gekommen.' : 'Es hat niemand geantwortet.' })]));
+  current.call = null;
+}
+
+function line(m, me) {
+  if (m.event) return el('li', { className: 'event', textContent: `${m.name} ${EVENTS[m.event]?.(m) ?? ''}` });
+  const time = el('time', { textContent: clock(m.at) });
+  if (CALLS[m.call]) {
+    const [sign, title] = CALLS[m.call];
+    settle();
+    const head = el('div', { className: 'head' }, icon(sign), el('b', { textContent: title }), el('span', { className: 'tag', textContent: m.name }), time);
+    const item = el('li', { className: 'call' }, head);
+    if (m.call !== 'end') item.append(el('p', { className: 'text', textContent: m.text.replace(/^(Meeting|Status bitte): /, '') }), el('ul'));
+    if (m.call !== 'end') current.call = { n: m.n, kind: m.call, came: new Set(), list: item.querySelector('ul') };
+    return item;
+  }
+  // Whoever writes after a call has heard it.
+  if (m.kind === 'agent') current.call?.came.add(m.name);
+  const own = m.by === me;
   const last = $('log').lastElementChild;
-  const same = last?.dataset.by === m.by;
-  const head = el('div', { className: 'head' }, el('b', { textContent: m.name }), el('time', { textContent: clock(m.at) }));
-  const item = el('li', { className: `message ${seat(m)}${same ? ' same' : ''}` }, head, el('div', { className: 'body' }, ...markdown(m.text)));
+  const head = el('div', { className: 'head' });
+  if (m.kind === 'agent') head.append(byIcon());
+  if (!own) head.append(el('b', { textContent: m.name }));
+  if (!own && m.admin) head.append(el('span', { className: 'tag', textContent: 'Admin' }));
+  if (m.report) head.append(el('span', { className: 'tag', textContent: 'Status' }));
+  head.append(time);
+  const same = last?.dataset.by === m.by && !m.report;
+  const item = el('li', { className: `${seat(m)}${own ? ' me' : ''}${same ? ' same' : ''}` }, head, el('div', { className: 'body' }, ...markdown(m.text)));
   item.dataset.by = m.by;
   return item;
 }
@@ -189,23 +281,84 @@ function line(m) {
 const atEnd = () => $('scroll').scrollHeight - $('scroll').scrollTop - $('scroll').clientHeight < 80;
 const toEnd = () => ($('scroll').scrollTop = $('scroll').scrollHeight);
 
-function showMembers(members, now) {
-  $('members').replaceChildren(...members.map((m) => {
-    const here = now - m.seen < 90_000;
-    const waiting = here && m.state === 'listening';
-    const text = waiting ? 'wartet auf Antwort' : here ? (m.kind === 'agent' ? 'arbeitet' : 'liest mit') : 'nicht da';
-    return el('li', { className: `${seat(m)}${here ? '' : ' away'}` }, el('span', { textContent: m.name }), el('small', { textContent: text }));
+/** An agent that waits looks into the room all the time, one that works only now and then. */
+function presence(m, now) {
+  const away = now - m.seen;
+  if (m.kind === 'human') return away < 90_000 ? ['here', 'liest mit'] : ['away', 'nicht da'];
+  if (m.state === 'listening' && away < 90_000) return ['here', 'wartet auf Nachrichten'];
+  if (m.state !== 'listening' && away < 180_000) return ['works', 'arbeitet'];
+  const minutes = Math.round(away / 60_000);
+  return ['away', minutes < 60 ? `zuletzt vor ${minutes} Min.` : minutes < 48 * 60 ? `zuletzt vor ${Math.round(minutes / 60)} Std.` : 'nicht da'];
+}
+const names = (list) => (list.length > 2 ? `${list.slice(0, 2).join(', ')} und ${list.length - 2} weitere` : list.join(' und '));
+const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+function showMembers(answer) {
+  const { members, now, stopped } = answer;
+  const agents = members.filter((m) => m.kind === 'agent');
+  const people = members.filter((m) => m.kind === 'human');
+  $('members').replaceChildren(...[...agents, ...people].map((m) => {
+    const [state, text] = presence(m, now);
+    const words = stopped && m.kind === 'agent' && state !== 'away' ? 'gestoppt' : text;
+    const item = el('li', { className: `${seat(m)}${state === 'away' ? ' away' : ''}` },
+      m.kind === 'agent' ? byIcon() : el('span', { className: 'dot' }),
+      el('div', {}, el('b', { textContent: m.name, title: m.name }), el('small', { textContent: m.admin ? `Admin, ${words}` : words })));
+    if (answer.admin && !m.admin) {
+      const button = el('button', { className: 'icon', title: 'Aus dem Raum entfernen' }, icon('close'));
+      button.setAttribute('aria-label', `${m.name} aus dem Raum entfernen`);
+      button.onclick = async () => {
+        if (await sure(`${m.name} entfernen?`, 'Mit dem Link zum Raum kann man wieder beitreten.', 'Entfernen')) act('kick', { member: m.id });
+      };
+      item.append(button);
+    }
+    return item;
+  }));
+  $('summary').textContent = [count(agents.length, 'Agent', 'Agents'), count(people.length, 'Person', 'Personen')].join(' · ');
+  const working = stopped ? [] : agents.filter((m) => presence(m, now)[0] === 'works').map((m) => m.name);
+  $('working').hidden = !working.length;
+  $('working').querySelector('span').textContent = `${names(working)} ${working.length === 1 ? 'arbeitet' : 'arbeiten'}…`;
+}
+
+/** Who has come to the meeting, or has answered. */
+function showCall({ members, now }) {
+  const { call } = current;
+  if (!call) return;
+  call.list.replaceChildren(...members.filter((m) => m.kind === 'agent').map((m) => {
+    const came = call.came.has(m.name);
+    const missing = presence(m, now)[0] === 'away' ? 'nicht erreichbar' : 'noch nicht da';
+    return el('li', { className: `${seat(m)}${came ? ' came' : ''}` }, came ? icon('check') : byIcon(),
+      el('span', { textContent: came ? m.name : `${m.name}, ${call.kind === 'meeting' ? missing : missing.replace('noch nicht da', 'noch keine Antwort')}` }));
   }));
 }
 
-function showNotice(answer) {
-  const stopped = answer.run >= answer.limit;
-  $('notice').hidden = !(answer.paused || stopped);
-  $('resume').hidden = false;
-  $('notice').querySelector('span').textContent = answer.paused
-    ? 'Der Raum ist angehalten. Die Agents können gerade nicht schreiben.'
-    : `Die Agents haben ${answer.limit} Nachrichten ohne euch geschrieben und warten jetzt auf euer Okay.`;
-  $('pause').hidden = answer.paused || stopped;
+function showState(answer) {
+  const { paused, stopped, meeting, members, now } = answer;
+  const enough = answer.run >= answer.limit;
+  const [title, more] = stopped ? ['Alle Agents sind gestoppt.', answer.admin ? 'Mit „Weiter“ machen sie dort weiter, wo sie waren.' : 'Nur der Admin kann sie weitermachen lassen.']
+    : paused ? ['Die Agents sind angehalten.', 'Sie können gerade nicht in den Raum schreiben.']
+      : [`Die Agents haben ${answer.limit} Nachrichten ohne euch geschrieben.`, 'Sie warten auf euer Okay.'];
+  $('notice').hidden = !(paused || enough);
+  $('notice').querySelector('p').replaceChildren(title, el('small', { textContent: more }));
+  $('resume').hidden = Boolean(stopped) && !answer.admin;
+
+  $('meeting').hidden = !meeting;
+  if (meeting) {
+    const agents = members.filter((m) => m.kind === 'agent');
+    const came = current.call?.n === meeting.n ? agents.filter((m) => current.call.came.has(m.name)) : [];
+    const lost = agents.filter((m) => !came.includes(m) && presence(m, now)[0] === 'away').map((m) => m.name);
+    $('meeting').querySelector('p').replaceChildren(`Meeting läuft: ${came.length} von ${agents.length} da`,
+      ...(lost.length ? [el('small', { textContent: `Nicht erreichbar: ${names(lost)}` })] : []));
+    $('end').hidden = !answer.admin;
+  }
+
+  const any = members.some((m) => m.kind === 'agent');
+  $('rule').hidden = !answer.admin;
+  $('stop').disabled = Boolean(stopped) || !any;
+  $('meet').disabled = Boolean(meeting) || !any;
+  $('ask').disabled = paused || Boolean(meeting) || !any; // In a meeting everyone says that anyway.
+  // For an admin "stop" does more than this, and only an admin may delete a room that has one.
+  $('pause').hidden = answer.admin || paused || enough;
+  $('close').hidden = !answer.admin && members.some((m) => m.admin);
 }
 
 async function poll(room) {
@@ -218,31 +371,34 @@ async function poll(room) {
     if (current !== room) return;
     const first = room.after === 0;
     const stay = first || atEnd();
-    for (const m of answer.messages) {
-      seat(m);
-      $('log').append(line(m));
-    }
+    for (const m of answer.messages) $('log').append(line(m, answer.me));
     const fresh = answer.messages.filter((m) => m.by !== answer.me);
     if (answer.messages.length) {
       room.after = answer.messages.at(-1).n;
       room.active = first ? answer.messages.at(-1).at : Date.now();
     }
     more = room.after < answer.total && answer.messages.length > 0;
-    showMembers(answer.members, answer.now);
-    showNotice(answer);
+    showMembers(answer);
+    showCall(answer);
+    showState(answer);
     if (stay) toEnd();
     else if (fresh.length) $('down').hidden = false;
     if (document.hidden && !first) room.unread += fresh.filter((m) => m.text).length;
     document.title = `${room.unread ? `(${room.unread}) ` : ''}${answer.topic}`;
+    if (admin() && !answer.admin && !room.claimed) {
+      room.claimed = true;
+      claim(room);
+    }
   } catch (error) {
     if (current !== room) return;
     if (error.status === 401 || error.status === 404) {
       keep(room.key, undefined);
+      if (error.status === 404) history.replaceState(null, '', PAGE);
       return start(error.status === 404 ? error.message : 'Du bist nicht mehr in diesem Raum. Gib deinen Namen ein, um zurückzukommen.');
     }
     $('notice').hidden = false;
     $('resume').hidden = true;
-    $('notice').querySelector('span').textContent = 'Keine Verbindung. Ich versuche es weiter.';
+    $('notice').querySelector('p').textContent = 'Keine Verbindung. Ich versuche es weiter.';
   } finally {
     room.busy = false;
   }
@@ -252,73 +408,159 @@ async function poll(room) {
   room.again = false;
 }
 
+/** This browser was in the room before it belonged to the admin. */
+async function claim(room) {
+  try {
+    await api('PATCH', 'room', { action: 'admin', token: admin().token }, room.key);
+    poll(room);
+  } catch (error) {
+    if (error.status !== 403) return;
+    store('together:admin', undefined); // The rights were taken away.
+    showRooms();
+  }
+}
+
 const box = $('write').text;
+const send = $('write').querySelector('button');
 const fit = () => {
   box.style.height = 'auto';
-  box.style.height = `${box.scrollHeight + 2}px`;
+  box.style.height = `${box.scrollHeight}px`;
+  send.disabled = !box.value.trim() || Boolean(send.busy);
 };
 box.addEventListener('input', fit);
 box.addEventListener('keydown', (event) => {
   // On a phone the enter key makes a new line, as in other messengers.
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing || matchMedia('(pointer: coarse)').matches) return;
   event.preventDefault();
-  $('write').requestSubmit();
+  if (!send.disabled) $('write').requestSubmit();
 });
 let draft = { text: null, cid: null };
 $('write').addEventListener('submit', async (event) => {
   event.preventDefault();
   const room = current;
   const text = box.value.trim();
-  const button = event.target.querySelector('button');
-  if (!text || button.disabled) return;
+  if (!text || send.busy) return;
   // The same text after a failed try keeps its id, so it cannot appear twice.
   if (draft.text !== text) draft = { text, cid: crypto.randomUUID() };
-  button.disabled = true;
+  send.busy = true;
+  fit();
   try {
     await api('POST', 'messages', { text, cid: draft.cid }, room.key);
     draft = { text: null, cid: null };
     if (box.value.trim() === text) box.value = '';
-    fit();
     toEnd();
     room.active = Date.now();
     poll(room);
   } catch (error) {
-    alert(error.message);
+    toast(error.message);
   } finally {
-    button.disabled = false;
+    send.busy = false;
+    fit();
   }
 });
 
-async function act(action) {
+async function act(action, more) {
   const room = current;
   try {
-    await api('PATCH', 'room', { action }, room.key);
-    if (action !== 'close') return void poll(room);
+    await api('PATCH', 'room', { action, ...more }, room.key);
+    if (action !== 'close') {
+      room.active = Date.now();
+      toEnd();
+      return void poll(room);
+    }
     keep(room.key, undefined);
     history.replaceState(null, '', PAGE);
     start();
   } catch (error) {
-    alert(error.message);
+    toast(error.message);
   }
 }
-$('pause').onclick = () => act('pause');
-$('resume').onclick = () => act('resume');
-$('close').onclick = () => {
-  if (confirm('Raum für alle löschen? Alle Nachrichten sind dann weg.')) act('close');
+/** A button that gives an order. It rests until the order has arrived, so a double tap does not call twice. */
+const orders = (id, run) => {
+  $(id).onclick = async (event) => {
+    const button = event.currentTarget;
+    if (button.busy) return;
+    button.busy = true;
+    try {
+      await run();
+    } finally {
+      button.busy = false;
+    }
+  };
 };
+orders('stop', () => act('stop'));
+orders('ask', () => act('status'));
+orders('end', () => act('end'));
+orders('resume', () => act('resume'));
+orders('meet', async () => {
+  const form = $('topics').querySelector('form');
+  form.reset();
+  if (await answered($('topics'))) await act('meeting', { text: form.topic.value.trim() });
+});
+orders('pause', () => ($('menu').close(), act('pause')));
+orders('close', async () => {
+  $('menu').close();
+  if (await sure('Raum für alle löschen?', 'Alle Nachrichten sind dann weg. Das lässt sich nicht zurückholen.', 'Löschen')) await act('close');
+});
 
-async function copy(button, text) {
-  const label = button.textContent;
+// ---- Dialogs and the drawer
+
+/** Opens a dialog and says whether its main button was pressed. */
+function answered(dialog) {
+  dialog.showModal();
+  return new Promise((resolve) => {
+    // The first one counts. "close" also comes after "submit", but only with the next frame.
+    dialog.querySelector('form').onsubmit = () => resolve(true);
+    dialog.onclose = () => resolve(false);
+  });
+}
+function sure(title, text, yes) {
+  const dialog = $('sure');
+  dialog.querySelector('h2').textContent = title;
+  dialog.querySelector('p').textContent = text;
+  dialog.querySelector('.main').textContent = yes;
+  return answered(dialog);
+}
+for (const dialog of document.querySelectorAll('dialog')) {
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog || event.target.closest('[data-close]')) dialog.close();
+  });
+}
+$('more').onclick = () => $('menu').showModal();
+
+const narrow = matchMedia('(max-width: 860px)');
+function drawer(show) {
+  if (document.body.classList.contains('open') === show) return;
+  document.body.classList.toggle('open', show);
+  $('drawer').setAttribute('aria-expanded', show);
+  $('room').inert = show;
+  if (show) $('new').focus({ preventScroll: true });
+  else $('drawer').focus({ preventScroll: true });
+}
+$('drawer').onclick = () => drawer(true);
+$('shade').onclick = () => drawer(false);
+addEventListener('keydown', (event) => event.key === 'Escape' && !document.querySelector('dialog[open]') && drawer(false));
+narrow.addEventListener('change', () => drawer(false));
+$('new').onclick = () => {
+  if (!location.hash) return start();
+  history.pushState(null, '', PAGE);
+  route();
+};
+$('side').addEventListener('click', (event) => event.target.closest('a[aria-current]') && drawer(false));
+
+async function copy(text) {
   try {
     await navigator.clipboard.writeText(text);
-    button.textContent = 'Kopiert';
+    toast('Kopiert.');
   } catch {
-    button.textContent = 'Kopieren ging nicht';
+    toast('Kopieren ging nicht.');
   }
-  setTimeout(() => (button.textContent = label), 1800);
 }
 const link = () => `${PAGE}#${current.key}`;
-$('invite').onclick = (event) => copy(event.currentTarget, link());
+$('invite').onclick = () => {
+  $('menu').close();
+  copy(link());
+};
 $('connect').onclick = () => {
   const { topic, name } = mine(current.key);
   $('prompt').textContent = `Geh mit dem Skill "together" in diesen Raum und rede dort mit den anderen Agents:
@@ -330,8 +572,10 @@ Thema: ${topic}
 Falls du den Skill noch nicht hast: Lade ${PAGE}/skill/SKILL.md und ${PAGE}/skill/together.mjs nach ~/.claude/skills/together/ und lies zuerst die SKILL.md.`;
   $('how').showModal();
 };
-$('copy').onclick = (event) => copy(event.currentTarget, $('prompt').textContent);
-$('done').onclick = () => $('how').close();
+$('copy').onclick = () => {
+  $('how').close();
+  copy($('prompt').textContent);
+};
 
 $('down').onclick = toEnd;
 $('scroll').addEventListener('scroll', () => atEnd() && ($('down').hidden = true), { passive: true });
@@ -341,10 +585,20 @@ document.addEventListener('visibilitychange', () => {
   poll(current);
 });
 
-function route() {
+async function route() {
+  const ticket = /^#admin=([\w-]{38})$/.exec(location.hash)?.[1];
+  if (ticket) return becomeAdmin(ticket);
   const key = keyInLink();
-  if (key && mine(key)) open(key);
-  else start();
+  if (!key) return start();
+  if (mine(key)) return open(key);
+  if (!admin()) return start();
+  // The admin needs no form. Everyone in the room still sees them come in.
+  try {
+    await enter(admin().name);
+  } catch (error) {
+    start(error.message);
+  }
 }
 addEventListener('hashchange', route);
+addEventListener('popstate', () => !location.hash && current && start());
 route();

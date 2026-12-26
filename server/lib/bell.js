@@ -10,6 +10,9 @@ import { redis } from './redis.js';
 //   cc:bells   by role: the channel, the database user made for it and its key
 const BELLS = 'cc:bells';
 const KEEP_MS = 30_000;
+let own = null;
+/** On the PC itself both ends are at hand: `call(role, data)` tells them. */
+export const useBell = (call) => (own = call);
 const known = new Map(); // By role, so that ringing does not have to look it up each time.
 
 async function stored(role) {
@@ -23,6 +26,7 @@ async function stored(role) {
 
 /** Never throws: whoever misses it finds out with the next ordinary look. Tells whether it was called out. */
 export async function ring(role, data = '1') {
+  if (own) return own(role, data);
   try {
     const bell = await stored(role);
     if (!bell?.channel) return false;
@@ -41,6 +45,7 @@ export const echo = (role) => ring(role, 'echo');
 
 /** Where to listen, or null when this database cannot do it. Then the caller goes on asking. */
 export async function bellFor(role) {
+  if (own) return null;
   try {
     known.delete(role);
     let bell = await stored(role);
@@ -66,11 +71,22 @@ export async function bellFor(role) {
 
 /** A phone that is no longer paired must not hear anything. */
 export async function dropBell(role) {
+  if (own) return;
   const raw = await redis('HGET', BELLS, role);
   known.set(role, { at: Date.now(), bell: null });
   if (!raw) return;
   await redis('HDEL', BELLS, role);
   await redis('ACL', 'DELUSER', JSON.parse(raw).user).catch(() => {});
+}
+
+/**
+ * Passes a sealed packet between phone and PC when they cannot reach each other directly. Only those two have the key, so this server cannot
+ * read it, and it does not keep it. The answer says whether the other side is listening.
+ */
+export async function pass(role, wire) {
+  if (typeof wire !== 'string' || !/^[\w-]+$/.test(wire)) throw new HttpError(400, 'wire is invalid');
+  const bell = await stored(role);
+  return { ok: Boolean(bell?.channel) && Number(await redis('PUBLISH', bell.channel, JSON.stringify({ wire }))) > 0 };
 }
 
 const LOOKER = /^[\w-]{8,40}$/;

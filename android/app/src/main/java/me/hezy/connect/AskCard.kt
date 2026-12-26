@@ -3,6 +3,7 @@ package me.hezy.connect
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -43,7 +44,7 @@ import androidx.compose.ui.unit.sp
 
 /** A prompt, plan or question that waits for the user, right above the text field. The oldest open one comes first. */
 @Composable
-fun AskCard(asks: List<Ask>, onAnswer: (Ask, Boolean, Map<String, String>?) -> Unit) {
+fun AskCard(asks: List<Ask>, onAnswer: (Ask, Boolean, Map<String, String>?, Boolean) -> Unit) {
     val ask = asks.firstOrNull { it.allowed == null } ?: asks.firstOrNull() ?: return
     // The text field below needs its room while the keyboard is open.
     val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -91,14 +92,23 @@ fun AskCard(asks: List<Ask>, onAnswer: (Ask, Boolean, Map<String, String>?) -> U
                     val question = ask.kind == AskKind.Question
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedButton(
-                            { onAnswer(ask, false, null) }, Modifier.weight(1f).heightIn(min = 46.dp), shape = RoundedCornerShape(12.dp),
+                            { onAnswer(ask, false, null, false) }, Modifier.weight(1f).heightIn(min = 46.dp), shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = Pocket.Text), border = BorderStroke(1.dp, Pocket.CardEdge),
                         ) { Text(if (question) "Überspringen" else if (ask.kind == AskKind.Plan) "Noch nicht" else "Ablehnen", fontSize = 15.sp, maxLines = 1) }
                         Button(
-                            { onAnswer(ask, true, if (question) ask.questions.associate { it.question to picked[it.question].orEmpty().joinToString(", ") } else null) },
+                            { onAnswer(ask, true, if (question) ask.questions.associate { it.question to picked[it.question].orEmpty().joinToString(", ") } else null, false) },
                             Modifier.weight(1f).heightIn(min = 46.dp), shape = RoundedCornerShape(12.dp),
                             enabled = !question || ask.questions.all { !picked[it.question].isNullOrEmpty() },
                         ) { Text(if (question) "Antworten" else if (ask.kind == AskKind.Plan) "Plan annehmen" else "Erlauben", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
+                    }
+                    if (ask.always.isNotEmpty()) Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).border(1.dp, Pocket.CardEdge, RoundedCornerShape(12.dp))
+                            .clickable(role = Role.Button) { onAnswer(ask, true, null, true) }.heightIn(min = 46.dp).padding(horizontal = 14.dp, vertical = 8.dp),
+                        Arrangement.Center,
+                    ) {
+                        Text("Immer erlauben", fontSize = 15.sp, lineHeight = 20.sp)
+                        // What exactly, because it stays that way.
+                        Text(ask.always, color = Pocket.Dim, fontSize = 12.5.sp, lineHeight = 17.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)
                     }
                     if (ask.kind != AskKind.Permission) Text("Oder schreib unten deine eigene Antwort.", color = Pocket.Dim, fontSize = 13.sp)
                 } else {

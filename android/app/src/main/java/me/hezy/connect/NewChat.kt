@@ -92,9 +92,9 @@ fun NewChat(repo: Repo, state: AppState, onMode: () -> Unit, onModel: () -> Unit
         }
         Composer(
             hint = "Beschreib eine Aufgabe oder stell eine Frage",
-            controls = Controls(next.mode, state.about?.models?.find { it.id == next.model }?.name ?: "Modell", null, onMode, onModel) {},
+            controls = Controls(next.mode, state.about?.models?.find { it.id == next.model }?.name ?: "Modell", next.effort, null, onMode, onModel) {},
             canStop = false, onStop = {}, commands = emptyList(), onCommand = {}, start = state.returned.orEmpty(), enabled = next.model.isNotEmpty(), enterSends = state.options.enterSends, speech = state.options.speech,
-            onSpeech = { speech -> repo.setOptions { it.copy(speech = speech) } },
+            onSpeech = { speech -> repo.setOptions { it.copy(speech = speech) } }, given = state.draft, onTaken = repo::draftTaken,
         ) { text, picked ->
             val folder = next.folder
             when {
@@ -156,7 +156,7 @@ fun FolderPicker(repo: Repo, about: About?, start: Place?, onClose: () -> Unit, 
         try {
             here = repo.folders(path)
         } catch (e: IOException) {
-            problem = if (e is Repo.Refused) e.message else "Der Server ist gerade nicht erreichbar."
+            problem = if (e is Repo.Refused || e is PcAway) e.message else "Dein PC ist gerade nicht erreichbar."
         }
     }
     fun up() {

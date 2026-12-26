@@ -21,6 +21,8 @@ data class Options(
     val enterSends: Boolean = false,
     /** The language of dictation, as in "de-DE". */
     val speech: String = "de-DE",
+    /** Notify about what was started at the PC: "away" (nobody is there), "always" or "never". The PC decides, this is what it last said. */
+    val pcDone: String = "away",
     /** Texts reach Claude while it works. Otherwise they wait until it is done. */
     val interrupt: Boolean = true,
     /** Keeps the screen on while Claude works in the chat on it. */
@@ -37,7 +39,7 @@ data class Options(
 
     fun toJson(): JSONObject = JSONObject().put("answers", answers).put("asks", asks).put("preview", preview).put("quiet", quiet)
         .put("quietFrom", quietFrom).put("quietTo", quietTo).put("muted", JSONArray(muted.toList())).put("textSize", textSize.toDouble()).put("tools", tools.name)
-        .put("enterSends", enterSends).put("speech", speech).put("interrupt", interrupt).put("stayAwake", stayAwake).put("lock", lock).put("lockAfter", lockAfter)
+        .put("enterSends", enterSends).put("speech", speech).put("pcDone", pcDone).put("interrupt", interrupt).put("stayAwake", stayAwake).put("lock", lock).put("lockAfter", lockAfter)
 
     companion object {
         fun from(json: JSONObject) = Options().let { d ->
@@ -45,7 +47,7 @@ data class Options(
                 json.optBoolean("answers", d.answers), json.optBoolean("asks", d.asks), json.optBoolean("preview", d.preview), json.optBoolean("quiet", d.quiet),
                 json.optInt("quietFrom", d.quietFrom), json.optInt("quietTo", d.quietTo), json.optJSONArray("muted").strings().toSet(),
                 json.optDouble("textSize", 1.0).toFloat().coerceIn(0.8f, 1.5f), Tools.entries.find { it.name == json.optString("tools") } ?: d.tools,
-                json.optBoolean("enterSends", d.enterSends), json.optString("speech").ifEmpty { d.speech }, json.optBoolean("interrupt", d.interrupt), json.optBoolean("stayAwake", d.stayAwake),
+                json.optBoolean("enterSends", d.enterSends), json.optString("speech").ifEmpty { d.speech }, json.optString("pcDone").ifEmpty { d.pcDone }, json.optBoolean("interrupt", d.interrupt), json.optBoolean("stayAwake", d.stayAwake),
                 json.optBoolean("lock", d.lock), json.optInt("lockAfter", d.lockAfter),
             )
         }

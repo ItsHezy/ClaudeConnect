@@ -19,9 +19,10 @@ node ~/.claude/skills/text-me/connect.mjs <command>
 | `ask "question" [--wait 540]` | Sends a question, waits up to that many seconds and prints the reply. |
 | `read` | Prints texts in this chat that you have not read yet, and marks them read. |
 | `history [20]` | Prints the last messages of this chat from both sides. |
-| `status` | Shows whether a phone is paired, can get notifications, and whether this chat is listening. |
-| `pair` | Prints a pairing code for the app. Valid for 10 minutes. |
+| `status` | Shows whether a phone is paired, can get notifications, the security number to compare with the app, and whether this chat is listening. |
+| `pair [--address <ip>]` | Prints a pairing code for the app. Valid for 10 minutes. The phone has to be in the same network as this PC. If they only meet in Tailscale, give this PC's Tailscale address. |
 | `unpair` | Cuts the phone off, for example if it is lost. |
+| `together-admin <name>` | Prints a link that makes one browser admin of the rooms on hezy.me/together. Give it only to the user. `off` takes the rights from all. |
 
 For text with quotes, backticks, `$` or several lines, pass `-` and use stdin:
 
